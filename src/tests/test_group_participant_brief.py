@@ -75,6 +75,31 @@ def test_brief_empty_or_placeholder(engine):
     assert engine.get_user_brief("未知") == ""
 
 
+def test_reply_address_requires_recorded_usage_in_current_chat(engine):
+    wiki = engine.wiki_dir / "users" / "树影备忘.md"
+    wiki.write_text(
+        "# 树影备忘\n\n## 别名\n"
+        "- 别名：阿树（来源：测试群 2026-11-20）\n"
+        "- 群友叫他「老树」（来源：别的群 2026-11-26）\n"
+        "- 别人叫他「小树」（来源：测试群 2026-11-27）[待验证]\n"
+        "\n## 与其他人的关系\n"
+        "- 小舟：同群，小舟称呼其为「树哥」（来源：测试群 2026-11-29）\n",
+        encoding="utf-8",
+    )
+    assert engine.get_user_address("树影备忘", "测试群") == "树哥"
+    assert engine.get_user_address("树影备忘", "别的群") == "老树"
+    assert engine.get_user_address("树影备忘", "测试") == ""
+    wiki.write_text(
+        "# 树影备忘\n\n## 别名\n- 阿树（来源：测试群 2026-11-20）\n"
+        "- 别名：树老板（小舟对其的玩笑称呼）（来源：测试群 2026-11-21）\n"
+        "- 偏好被称呼为「树老板」（来源：测试群 2026-11-22）\n"
+        "\n## 与其他人的关系\n"
+        "- 小舟：同群成员，树影备忘称呼其为「舟哥」（来源：测试群 2026-11-23）\n",
+        encoding="utf-8",
+    )
+    assert engine.get_user_address("树影备忘", "测试群") == ""
+
+
 def _msg(sender, text="hi", chat="弓箭2战神公会"):
     return ChatMessage(text=text, sender=sender, sender_type=SenderType.OTHER, chat_name=chat)
 

@@ -10,7 +10,7 @@
     <rule>关系正式时可直接简短致谢；不要机械禁止“谢谢”。</rule>
   </behavior_delta>
   <examples trust="style_only">
-    <example><input>你也太会了</input><output>谢谢呀</output></example>
+    <example><input>阿棠：你也太会了</input><output>谢谢你呀，阿棠</output></example>
     <example><input>这个判断真准</input><output>刚好猜对啦</output></example>
   </examples>
 </skill>

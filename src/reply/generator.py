@@ -87,6 +87,18 @@ def _apply_at_policy(replies: List[str], keep_rate: Optional[float] = AT_KEEP_RA
     return result
 
 
+def _normalize_address_punctuation(reply: str, sender: Optional[str]) -> str:
+    """Fix a colon after an explicit vocative while preserving names inside sentences."""
+    if not sender:
+        return reply
+    mention = _LEADING_AT_RE.match(reply)
+    offset = mention.end() if mention else 0
+    body = re.sub(
+        rf"^{re.escape(sender)}\s*[:：]\s*(?=\S)", lambda _: f"{sender}，", reply[offset:], count=1,
+    )
+    return reply[:offset] + body
+
+
 # 接话轮数：被 @ 或引用后随机给 2～4 轮（30 分钟有效）；主动插话对象单独缩为 1～3 轮 + 5 分钟短窗口；
 # 每接一次减 1（不刷新 TTL）；从上次回复算起中间他人消息超过 3 条即失效。
 FOLLOWUP_ROUNDS = (2, 4)            # 被 @ / 引用：随机 2～4 轮
@@ -1103,14 +1115,28 @@ class ReplyGenerator:
         prior = list(all_messages[:-n_unreplied]) + list(unreplied[:-1])
         context_msgs = [(m.sender, m.text) for m in prior if m.text][-3:]
 
+        eligible_address = ""
+        if (
+            is_group and self.memory_engine is not None
+            and last_msg.sender_type == SenderType.OTHER and last_msg.sender
+            and last_msg.sender not in _UNKNOWN_SENDERS
+            and {message.sender for message in unreplied if message.sender_type == SenderType.OTHER} == {last_msg.sender}
+        ):
+            recorded_name = self.memory_engine.get_user_address(last_msg.sender, chat_name)
+            recent_self = [message for message in all_messages if message.sender_type == SenderType.SELF][-3:]
+            if isinstance(recorded_name, str) and recorded_name and all(
+                recorded_name not in (message.text or "") for message in recent_self
+            ):
+                eligible_address = recorded_name
+
         deadline = time.time() + 20.0
         t_route_start = time.time()
-        matched_skills = self._route_skills(
+        matched_skills, warm_address = self._route_skills(
             route_text,
             context_messages=context_msgs,
             is_group=is_group,
             deadline=deadline,
-        ) if self.enable_skills else []
+        ) if self.enable_skills or eligible_address else ([], False)
         _logger.info(f"[Perf][Generate] skill routing={(time.time()-t_route_start)*1000:.0f}ms")
 
         # FORCE_SKILL 环境变量：跳过路由，强制注入指定 skill（用于隔离测试 skill 内容）
@@ -1146,6 +1172,7 @@ class ReplyGenerator:
                 system_prompt += "\n\n" + rendered_sticker
 
         tools_context = self._build_tools_context(chat_name)
+        warm_reply_name = eligible_address if warm_address else ""
 
         user_prompt = self._build_user_prompt(
             unreplied, all_messages, is_group,
@@ -1153,6 +1180,7 @@ class ReplyGenerator:
             enable_unread_dedup=enable_unread_dedup,
             enable_timestamps=enable_timestamps,
             tools_context=tools_context,
+            warm_reply_name=warm_reply_name,
         )
 
         # Skill 兜底：明确场景未命中时，群聊默认 group_banter，私聊默认 casual_chat
@@ -1271,6 +1299,7 @@ class ReplyGenerator:
                         enable_unread_dedup=enable_unread_dedup,
                         enable_timestamps=enable_timestamps,
                         tools_context=tools_context,
+                        warm_reply_name=warm_reply_name,
                     )
                     if skill_parts:
                         user_prompt = self._append_request_sections(user_prompt, skill_parts)
@@ -1390,6 +1419,11 @@ class ReplyGenerator:
             (m.sender if (m := RelationshipEngine._reply_target_msg(r, unreplied)) is not None else _reply_target(r, unreplied))
             for r in replies
         ]
+        if warm_reply_name:
+            replies = [
+                _normalize_address_punctuation(reply, warm_reply_name) if target == last_msg.sender else reply
+                for reply, target in zip(replies, self.last_reply_targets)
+            ]
         # 未知昵称不依赖聊天类型清理，避免类型误判时发出 @未知。
         replies = _apply_at_policy(replies, keep_rate=AT_KEEP_RATE if is_group else None)
         self.last_llm_messages = [dict(m) for m in final_messages]
@@ -1674,27 +1708,36 @@ class ReplyGenerator:
         return ""
 
     def _route_skills(self, user_text: str, context_messages: Optional[List[Tuple[str, str]]] = None,
-                      is_group: bool = False, deadline: Optional[float] = None) -> List[str]:
-        """模型辅助路由：根据用户消息判断需要加载哪个 skill。
-
-        返回列表是为了兼容旧逻辑，但内部强制单选：
-        - 提示词要求 LLM 只输出一个最匹配的 skill
-        - 如果 LLM 返回多个，按 _SKILL_PRIORITY 取优先级最高者
-        """
+                      is_group: bool = False, deadline: Optional[float] = None) -> Tuple[List[str], bool]:
+        """选择一个 skill，并判断是否适合用称呼回应当前发言者。"""
         if not user_text or not self.llm_client:
-            return []
+            return [], False
 
-        manifest = self._load_skill_manifest()
-        if not manifest:
-            return []
+        manifest = self._load_skill_manifest() if self.enable_skills else []
+        if not manifest and not is_group:
+            return [], False
 
-        # 构建轻量、结构化路由 prompt；具体触发语义来自各 skill 的 summary。
-        skill_list = "\n".join(
-            f'<skill name="{xml_escape(s["name"], quote=True)}">'
-            f'{xml_escape(s["description"])}'
-            f'</skill>'
-            for s in manifest
-        )
+        task = "判断当前群聊消息是否适合在回复中用称呼。"
+        schema = '{"warm_address":false}'
+        skill_block = ""
+        if manifest:
+            task = "从 available_skills 中选择最匹配当前消息的一个 skill，并判断是否适合用称呼。"
+            schema = '{"skills":["skill_name"],"warm_address":false}'
+            skill_list = "\n".join(
+                f'<skill name="{xml_escape(skill["name"], quote=True)}">'
+                f'{xml_escape(skill["description"])}</skill>'
+                for skill in manifest
+            )
+            priority_hint = " > ".join(_SKILL_PRIORITY)
+            skill_block = (
+                f'  <available_skills>\n{skill_list}\n  </available_skills>\n'
+                f'  <tie_break_order>{xml_escape(priority_hint)}</tie_break_order>\n'
+                '  <selection_rules>\n'
+                '    <rule>只选择语义最匹配的一个 skill；不要仅凭单个关键词判断。</rule>\n'
+                '    <rule>结合聊天类型、当前消息和最近对话判断完整意图。</rule>\n'
+                '    <rule>没有匹配项时返回空数组。</rule>\n'
+                '  </selection_rules>\n'
+            )
 
         chat_type = "群聊" if is_group else "私聊"
 
@@ -1707,25 +1750,19 @@ class ReplyGenerator:
             )
             context_block = f"<recent_messages>\n{lines}\n</recent_messages>\n"
 
-        priority_hint = " > ".join(_SKILL_PRIORITY)
-
         router_prompt = (
             '<skill_routing_request>\n'
-            '  <task>从 available_skills 中选择最匹配当前消息的一个 skill。</task>\n'
+            f'  <task>{task}</task>\n'
             f'  <conversation type="{xml_escape(chat_type, quote=True)}">\n'
             f'{context_block}'
             f'    <current_message>{xml_escape(user_text)}</current_message>\n'
             '  </conversation>\n'
-            '  <available_skills>\n'
-            f'{skill_list}\n'
-            '  </available_skills>\n'
-            f'  <tie_break_order>{xml_escape(priority_hint)}</tie_break_order>\n'
-            '  <selection_rules>\n'
-            '    <rule>只选择语义最匹配的一个 skill；不要仅凭单个关键词判断。</rule>\n'
-            '    <rule>结合聊天类型、当前消息和最近对话判断完整意图。</rule>\n'
-            '    <rule>没有匹配项时返回空数组。</rule>\n'
-            '  </selection_rules>\n'
-            '  <output_schema>{"skills":["skill_name"]}</output_schema>\n'
+            f'{skill_block}'
+            '  <addressing>如果这条消息适合用称呼表达关心或祝贺，把 warm_address 设为 true。'
+            '包括明确受挫或委屈（如费了很大劲却没办成）、分享明确的成果（如完成了困难的挑战）、'
+            '对你表达具体而真诚的夸奖。普通问答、简短追聊、重复安慰、客套和夸第三人时设为 false。'
+            '</addressing>\n'
+            f'  <output_schema>{schema}</output_schema>\n'
             '</skill_routing_request>'
         )
 
@@ -1765,8 +1802,9 @@ class ReplyGenerator:
                 data = self._extract_json(raw_str)
                 if isinstance(data, dict):
                     matched = data.get("skills", [])
+                    warm_address = data.get("warm_address") is True
                     if not isinstance(matched, list) or not all(isinstance(name, str) for name in matched):
-                        return []
+                        return [], warm_address
                     # 过滤有效 skill
                     valid = {s["name"] for s in manifest}
                     result = [name for name in matched if name in valid]
@@ -1779,7 +1817,7 @@ class ReplyGenerator:
                         )
                         result = [chosen]
                     _logger.info(f"[SkillRouter] 用户消息: {user_text[:30]}... -> 匹配技能: {result}")
-                    return result
+                    return result, warm_address
                 else:
                     _logger.warning(f"[SkillRouter] 用户消息: {user_text[:30]}... -> 未找到 JSON，原始响应: {raw_str[:100]}")
         except Exception as e:
@@ -1791,7 +1829,7 @@ class ReplyGenerator:
                     "timestamp": time.time(),
                     "error": f"{type(e).__name__}: {e}",
                 })
-        return []
+        return [], False
 
     def _system_prompt(self, enable_reply_restraint: Optional[bool] = None,
                        unreplied: Optional[List[ChatMessage]] = None,
@@ -1972,7 +2010,8 @@ class ReplyGenerator:
                            enable_time_awareness: Optional[bool] = None,
                            enable_unread_dedup: Optional[bool] = None,
                            enable_timestamps: Optional[bool] = None,
-                           tools_context: str = "") -> str:
+                           tools_context: str = "",
+                           warm_reply_name: str = "") -> str:
         """构建边界明确的动态请求：会话、记忆、缓存、历史和未读。"""
         if enable_time_awareness is None:
             enable_time_awareness = self.enable_time_awareness
@@ -1990,6 +2029,8 @@ class ReplyGenerator:
             f"<chat_type>{'group' if is_group else 'private'}</chat_type>",
             f"<mentioned>{str(is_at).lower()}</mentioned>",
         ]
+        if warm_reply_name:
+            session_fields.append(f"<warm_reply_name>{xml_escape(warm_reply_name)}</warm_reply_name>")
         from src.reply.relationship import describe_relationships
         unread_ids = {id(message) for message in unreplied}
         relations = describe_relationships(
@@ -2181,7 +2222,20 @@ class ReplyGenerator:
             "<rule>对方明确要求别再回、别烦或到此为止时，replies 必须为空。普通告别可以回一句很短的。只是不想继续当前话题时，不追问原因。</rule>",
             "<rule>不得使用来源中没有的设备状态、职业、经历、关系或行为，不得攻击家人或性别。</rule>",
             "<rule>幽默新增内容只能是对 unread 措辞或表达行为的非事实评价、反转或文字游戏；若引入来源中没有的具体人物、物品、交易、事件或行为，必须丢弃。</rule>",
+            "<rule>普通闲聊和简短接话默认省略称呼。安慰、称赞或接住夸奖时，如果对象明确、关系合适，"
+            "第一次接住这个情绪时优先在正文自然叫一次对方，把昵称融进这句话。"
+            "独立称呼放在句首时用逗号接正文。昵称在「不愧是阿棠」「阿棠牛逼」「可怜的阿棠」这类句子中跟着语法走。"
+            "群聊正文只用 warm_reply_name 给出的叫法，它在个人档案中有当前群其他成员实际使用的记录。"
+            "本轮没有可用的称呼提示时，直接接话。开头的 @ 是回复对象标记，可以用来标识发送者。"
+            "显示名、仅列为别名的字符串和个人档案里的本名，单独出现时都不能作为正文称呼。"
+            "刚叫过同一个人、称呼很拗口或身份不确定时，可以直接接他的话。</rule>",
         ]
+        if warm_reply_name:
+            guard_rules.append(
+                "<rule>如果本轮决定安慰、称赞或接夸，且语境合适，优先把 warm_reply_name 融进一句完整的正文。"
+                "例如夸人可以说「不愧是某某」「神了，某某」，轻松受挫时可以说「可怜的某某」。"
+                "范例只示范句式，按实际发生的事组织措辞。对方真的难过时，先接住具体感受，语气认真些。</rule>"
+            )
         if consumed_self_items:
             guard_rules.extend([
                 "<rule>consumed_self_replies 是你已经发过的话，用来了解你刚才说过什么、保持前后一致，不用于模仿。开头有「@昵称」的，回复对象就是这个人；没有的，回复对象是序号在它之前、最近一条你回应过的消息（@ 你、引用你或接你话）的发送者。</rule>",

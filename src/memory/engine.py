@@ -463,6 +463,20 @@ class MemoryEngine:
     _SOURCE_NOTE_RE = re.compile(r"[（(]来源[:：][^）)]*[）)]")
     _EMPTY_FIELD_RE = re.compile(r"^-\s*[^：:]+[：:]\s*$")
 
+    def get_user_address(self, user_name: str, chat_name: str) -> str:
+        """Read a recorded way group members address this user, independent of brief truncation."""
+        from src.memory.addressing import recorded_address
+
+        if not self._is_valid_main_name(user_name):
+            return ""
+        for name in self._all_names_for(user_name):
+            if "[待验证]" in name:
+                continue
+            path = self._user_wiki_path(name)
+            if path.is_file() and (address := recorded_address(self._load_wiki(path), chat_name)):
+                return address
+        return ""
+
     def get_user_brief(self, user_name: str, max_chars: int = 400) -> str:
         """群聊用的精简个人记忆：去空字段、（暂无）、来源标注、别名/共同群聊/MBTI/原话摘录，按整行截断。"""
         full = self.get_user_memory(user_name, max_chars=6000)
