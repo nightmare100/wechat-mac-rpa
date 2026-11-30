@@ -103,3 +103,8 @@ class GroupConfig:
         if effective_default:
             return True
         return any(cfg.get(key) is True for cfg in self._groups.values())
+
+    def is_group_opted_in(self, chat_name: str, key: str) -> bool:
+        """Read an explicit per-group opt-in without inheriting global defaults."""
+        self._reload_if_needed()
+        return self._groups.get(normalize_group_key(chat_name), {}).get(key) is True

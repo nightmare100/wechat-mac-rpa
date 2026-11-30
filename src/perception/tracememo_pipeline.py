@@ -143,7 +143,10 @@ class TraceMemoPipeline:
         requested_at = self._clock()
         messages = self._read_group_messages(talker, name, self._since[talker])
         self._since[talker] = max(self._since[talker], int(requested_at) - self.OVERLAP_SECONDS)
-        return PerceptionResult(chat_name=name, messages=messages, chat_list_items=[], screenshot_path="", is_group=True)
+        return PerceptionResult(
+            chat_name=name, messages=messages, chat_list_items=[], screenshot_path="",
+            is_group=True, chatroom_id=talker,
+        )
 
     def _read_group_messages(self, talker: str, name: str, start_time: int) -> list[ChatMessage]:
         data = self.client.request("/chatlog", {"talker": talker, "startTime": start_time})

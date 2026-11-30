@@ -1434,6 +1434,8 @@ class ReplyGenerator:
     def _resolve_chime_in_quiet_window(self, chat_name: str = ""):
         if self.group_config is not None and chat_name:
             override = self.group_config.get(chat_name, "chime_in_quiet_hours", None)
+            if override is False:
+                return None
             if isinstance(override, str):
                 raw = override.strip()
                 if raw.lower() in ("", "0", "off", "none", "false"):
@@ -1455,9 +1457,9 @@ class ReplyGenerator:
             return False
         return time.time() - self.chime_in_last.get(chat_name, self._started_at) >= self.chime_in_cooldown
 
-    def group_reply_candidates(self, chat_name, messages, history):
-        """按回复入口筛选群聊未读，关闭的入口不转交给另一条路径。"""
-        chime_on = self.is_chime_in_enabled(chat_name)
+    def group_reply_candidates(self, chat_name, messages, history, now: Optional[datetime] = None):
+        """按回复入口筛选群聊未读，关闭或处于深夜静默的入口不转交给另一条路径。"""
+        chime_on = self.is_chime_in_enabled(chat_name) and not self.in_chime_in_quiet_hours(chat_name, now=now)
         direct_on = self.is_direct_group_reply_enabled(chat_name)
         if chime_on and direct_on:
             return messages
@@ -1532,7 +1534,9 @@ class ReplyGenerator:
         """群聊回复逐条判断（不管 LLM 标没标 chime_in）：对象有现有触发的照常发；其余算主动插话，冷却中或 @别人 丢弃，放行则开始冷却。"""
         chime_on = self.is_chime_in_enabled(chat_name)
         direct_on = self.is_direct_group_reply_enabled(chat_name)
-        allowed = self.chime_in_allowed(chat_name)
+        now_dt = datetime.now()
+        in_quiet = self.in_chime_in_quiet_hours(chat_name, now=now_dt)
+        allowed = self.chime_in_allowed(chat_name, now=now_dt)
         kept, fresh_targets, dropped, dropped_at_other, chimed = [], set(), [], [], False
         for reply in replies:
             target = _reply_target(reply, unreplied)
@@ -1563,7 +1567,7 @@ class ReplyGenerator:
             self.last_chime_in_dropped = True
             if not chime_on:
                 reason = "已关闭"
-            elif self.in_chime_in_quiet_hours(chat_name):
+            elif in_quiet:
                 reason = "深夜静默时段"
             else:
                 reason = "冷却中"

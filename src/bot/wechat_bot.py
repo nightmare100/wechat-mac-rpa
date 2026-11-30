@@ -438,6 +438,13 @@ class WeChatBot:
         self.generator._system_prompt()  # persona 占位符（BOT_NAME 等）未配置时启动即报错
         self.sender = WeChatMessageSender(silent_mode=os.environ.get("WECHAT_SILENT_MODE") == "1")
         self.treasure_flow = self._build_treasure_flow()
+        self.study_quiz_flow = None
+        if os.environ.get("ENABLE_STUDY_QUIZ", "0").strip() == "1":
+            from src.bot.study_quiz import StudyQuizFlow
+            from src.study_quiz.bank import DEFAULT_ROOT, QuestionBank
+
+            root = Path(os.environ.get("STUDY_QUIZ_PDF_DIR", "").strip() or DEFAULT_ROOT).expanduser()
+            self.study_quiz_flow = StudyQuizFlow(QuestionBank(root), self._send_text, self._send_image)
         self.guild_excel_flow = None
         if self.group_config.any_group_enabled("guild_excel", self._guild_excel_global_enabled()):
             if getattr(self.perception, "source_name", None) == "tracememo":
@@ -802,6 +809,18 @@ class WeChatBot:
                     and chat_name not in {_normalize_chat_name(c) for c in self.no_reply_chats}):
                 guild_excel.poll(chat_name)
 
+            study_quiz = getattr(self, "study_quiz_flow", None)
+            study_quiz_allowed = False
+            if study_quiz is not None and is_group:
+                from src.bot.study_quiz import study_quiz_enabled
+
+                study_quiz_allowed = (
+                    study_quiz_enabled(self.group_config, chat_name)
+                    and (not self.sender.silent_mode or self.sender.in_silent_whitelist(chat_name))
+                    and chat_name not in {_normalize_chat_name(c) for c in self.no_reply_chats}
+                )
+                study_quiz.poll(chat_name, result.chatroom_id, allowed=study_quiz_allowed)
+
             if not unreplied:
                 self.logger.log_decision(tick_id, should_reply=False, reason="无未回复消息", latest_text="")
                 self.debug_logger.log_action("none", action_input="", success=False, error="无未回复消息")
@@ -874,6 +893,13 @@ class WeChatBot:
                 )
                 self.debug_logger.log_action("none", action_input="", success=False, error="上线静默中")
                 return
+
+            if study_quiz_allowed:
+                for msg in to_reply:
+                    reply = study_quiz.handle(chat_name, msg, result.chatroom_id)
+                    if reply is not None:
+                        self.global_store.mark_replied(chat_name, msg, reply)
+                        return
 
             if guild_excel_allowed:
                 for msg in to_reply:
@@ -1636,6 +1662,9 @@ class WeChatBot:
             return ""
 
         current_chat = _normalize_chat_name(result.chat_name)
+        study_quiz = getattr(self, "study_quiz_flow", None)
+        if study_quiz is not None and study_quiz.pending_for(current_chat):
+            return ""
         target_name = ""
         target_unread: int | str = 0
 

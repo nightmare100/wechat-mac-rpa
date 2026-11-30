@@ -62,6 +62,38 @@ class TestWeChatBot:
 
         bot.guild_excel_flow.poll.assert_called_once_with("测试群")
 
+    def test_study_quiz_uses_group_command_and_delivers_on_empty_tick(self, bot, monkeypatch, tmp_path):
+        from src.bot.group_config import GroupConfig
+        from src.bot.study_quiz import StudyQuizFlow
+        from src.study_quiz import QuizResult
+
+        monkeypatch.setenv("ENABLE_STUDY_QUIZ", "1")
+        config = tmp_path / "study-groups.json"
+        config.write_text('{"groups":{"测试群":{"study_quiz":true}}}')
+        bot.group_config = GroupConfig(config)
+        bot.sender = Mock(silent_mode=False)
+        bot.sender.send_file.return_value = ActionResult(success=True)
+        bot.generator.generate = Mock()
+        bank = Mock()
+        bank.generate.return_value = QuizResult((b"png fixture",))
+        bot.study_quiz_flow = StudyQuizFlow(bank, bot._send_text, bot._send_image)
+        group_id = "study@chatroom"
+        msg = ChatMessage(text="出题：数学-1x1", sender="甲", sender_type=SenderType.OTHER, chat_name="测试群")
+        bot.perception.perceive.side_effect = [
+            PerceptionResult("测试群", [msg], [], "", is_group=True, chatroom_id=group_id),
+            PerceptionResult("测试群", [], [], "", is_group=True, chatroom_id=group_id),
+        ]
+        bot.global_store.merge_tick.side_effect = [(Mock(messages=[msg]), [msg]), (Mock(messages=[]), [])]
+
+        bot.tick()
+        bot.study_quiz_flow._job.result(timeout=2)
+        bot.tick()
+
+        bot.global_store.mark_replied.assert_called_once_with("测试群", msg, "")
+        bot.generator.generate.assert_not_called()
+        bot.sender.send_file.assert_called_once()
+        assert bot.sender.send_file.call_args.kwargs["chat_name"] == "测试群"
+
     def test_tick_no_new_messages(self, bot, tmp_path):
         """没有新消息时不发送回复"""
         mock_result = PerceptionResult(

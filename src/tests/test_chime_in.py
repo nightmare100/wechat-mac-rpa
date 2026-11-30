@@ -36,7 +36,10 @@ def _run(gen, msg):
 
 @pytest.fixture(autouse=True)
 def no_self_refine(monkeypatch):
+    import src.reply.generator as gen_mod
+
     monkeypatch.setenv("ENABLE_SELF_REFINE", "0")
+    monkeypatch.setattr(gen_mod, "AT_KEEP_RATE", 0.0)
 
 
 def test_chime_in_starts_cooldown_and_blocks_next_chime_in():
@@ -301,16 +304,18 @@ def test_chime_in_quiet_hours_blocks_only_chime_in(monkeypatch):
     assert gen.chime_in_allowed("群", now=datetime(2026, 11, 26, 7, 30)) is True
     assert gen.chime_in_allowed("群", now=datetime(2026, 11, 26, 18, 10)) is True
 
-    # 强制模拟当前处于深夜静默时段：主动插话被拦截，但 @Bot 直接回复照常放行
+    # 强制模拟当前处于深夜静默时段：主动插话在入口层即被过滤（不调 LLM），@Bot 直接回复照常放行
     monkeypatch.setattr(gen, "in_chime_in_quiet_hours", lambda chat_name="", now=None: True)
     msg = _m("既梦", "红歪了一个")
+    at_bot = _m("相缺", "@『宵桜』囡囡 在吗")
+    assert gen.group_reply_candidates("群", [msg, at_bot], [msg, at_bot]) == [at_bot]
     assert "<chime_in_allowed>false</chime_in_allowed>" in gen._build_user_prompt([msg], [msg], is_group=True)
     assert _run(gen, msg) == []
     assert gen.last_chime_in_dropped is True
     assert "群" not in gen.chime_in_last
 
     gen.llm_client.content = '{"replies":["@相缺 在哒"],"chime_in":true}'
-    assert _run(gen, _m("相缺", "@『宵桜』囡囡 在吗")) == ["在哒"]
+    assert _run(gen, at_bot) == ["在哒"]
 
 
 def test_chime_in_quiet_hours_default_and_group_override(monkeypatch):
@@ -322,7 +327,7 @@ def test_chime_in_quiet_hours_default_and_group_override(monkeypatch):
     assert gen_default.chime_in_allowed("群", now=datetime(2026, 11, 26, 2, 0)) is False
     assert gen_default.chime_in_allowed("群", now=datetime(2026, 11, 26, 12, 0)) is True
 
-    # 支持通过 group_config 按群关闭或自定义静默时段
+    # 支持通过 group_config 按群关闭（字符串 "off" 或布尔 False）或自定义静默时段
     class _GroupCfg:
         def is_enabled(self, chat_name, key, default=True):
             return default
@@ -331,11 +336,14 @@ def test_chime_in_quiet_hours_default_and_group_override(monkeypatch):
             if key == "chime_in_quiet_hours":
                 if chat_name == "不眠群":
                     return "off"
+                if chat_name == "布尔关闭群":
+                    return False
                 if chat_name == "早睡群":
                     return "23:00-08:00"
             return default
 
     gen_default.group_config = _GroupCfg()
     assert gen_default.chime_in_allowed("不眠群", now=datetime(2026, 11, 26, 2, 0)) is True
+    assert gen_default.chime_in_allowed("布尔关闭群", now=datetime(2026, 11, 26, 2, 0)) is True
     assert gen_default.chime_in_allowed("早睡群", now=datetime(2026, 11, 26, 23, 15)) is False
     assert gen_default.chime_in_allowed("早睡群", now=datetime(2026, 11, 26, 8, 5)) is True
