@@ -173,3 +173,12 @@ def test_add_with_no_templates_does_not_write_to_library(tmp_path):
     with pytest.raises(TreasureMapError, match="缺少藏宝图封面模板"):
         library.add(full)
     assert not library_dir.exists()
+
+
+def test_prize_template_is_not_used_to_detect_unopened_cells(tmp_path):
+    Image.new("RGBA", (40, 40), (120, 90, 20, 255)).save(tmp_path / "prize.png")
+    board = Board(5, 5, 40 * COLS, 40 * ROWS)
+    image = np.zeros((board.height + 10, board.width + 10, 3), dtype=np.uint8)
+
+    with pytest.raises(TreasureMapError, match="缺少藏宝图封面模板"):
+        covered_cells(image, board, tmp_path)

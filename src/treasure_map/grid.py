@@ -1,5 +1,7 @@
-"""10×12 board grid. Covered cells are marked and excluded from comparison."""
+"""10×12 board geometry and tile recognition."""
 import hashlib
+import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,11 +21,14 @@ DUPLICATE_PIXEL_RECHECK_RATIO = 0.90
 _DUPLICATE_CELL_SIZE = 20
 _DUPLICATE_CELL_MEAN_ERROR = 10
 DEFAULT_COVER_DIR = Path(__file__).resolve().parents[3] / "cover_images"
-_COVER_CELL_SIZE = 40
-_COVER_SEARCH_MARGIN = 8
-_COVER_TEMPLATE_SIZES = range(37, 43)
-_COVER_PIXEL_TOLERANCE = 28
+_PRIZE_TEMPLATE = "prize.png"
+_TILE_SIZE = 40
+_TILE_SEARCH_MARGIN = 8
+_TILE_TEMPLATE_SIZES = range(37, 43)
+_TILE_PIXEL_TOLERANCE = 28
 _COVER_MATCH_PERCENT = 90
+_PRIZE_MATCH_PERCENT = 70
+_LOG = logging.getLogger(__name__)
 
 # Measured from the phone screenshots and the 828×1792 library shots.
 # The board is the same 10×12 layout; these rectangles place that grid on the playfield.
@@ -97,34 +102,21 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _matching_pixels(cell: np.ndarray, template: np.ndarray) -> np.ndarray:
+    return np.all(cv2.absdiff(cell, template) <= _TILE_PIXEL_TOLERANCE, axis=2)
+
+
 def _cover_pixels_match(cell: np.ndarray, template: np.ndarray) -> bool:
-    difference = cv2.absdiff(cell, template)
-    matching = np.count_nonzero(np.all(difference <= _COVER_PIXEL_TOLERANCE, axis=2))
-    return matching * 100 > cell.shape[0] * cell.shape[1] * _COVER_MATCH_PERCENT
+    matches = _matching_pixels(cell, template)
+    return np.count_nonzero(matches) * 100 > matches.size * _COVER_MATCH_PERCENT
 
 
-def covered_cells(image: np.ndarray, board: Board, cover_dir: Path = DEFAULT_COVER_DIR) -> frozenset[tuple[int, int]]:
-    """Find cells whose pixels match any single-cell cover template."""
-    templates = []
-    try:
-        if cover_dir.is_dir():
-            for path in sorted(cover_dir.iterdir()):
-                if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-                    template = read_rgb(path)
-                    for size in _COVER_TEMPLATE_SIZES:
-                        tiles = cv2.resize(template, (size, size), interpolation=cv2.INTER_AREA)
-                        templates.append(tiles)
-    except (OSError, TreasureMapError, cv2.error) as exc:
-        raise CoverTemplateError("藏宝图封面模板读取失败，请检查 cover_images") from exc
-    if not templates:
-        raise CoverTemplateError("缺少藏宝图封面模板，请先在 cover_images 放入单格封面图")
-
+def _cell_searches(image: np.ndarray, board: Board) -> Iterator[tuple[tuple[int, int], np.ndarray]]:
     # Allow for small differences in tile size and board position between screenshots.
     padding = max(board.width // COLS, board.height // ROWS) + 1
     padded = cv2.copyMakeBorder(image, padding, padding, padding, padding, cv2.BORDER_CONSTANT)
-    margin = _COVER_SEARCH_MARGIN / _COVER_CELL_SIZE
-    search_size = _COVER_CELL_SIZE + 2 * _COVER_SEARCH_MARGIN
-    hidden = set()
+    margin = _TILE_SEARCH_MARGIN / _TILE_SIZE
+    search_size = _TILE_SIZE + 2 * _TILE_SEARCH_MARGIN
     for row in range(ROWS):
         for col in range(COLS):
             x0, y0, x1, y1 = board.cell_bounds(row, col)
@@ -133,14 +125,70 @@ def covered_cells(image: np.ndarray, board: Board, cover_dir: Path = DEFAULT_COV
             dx, dy = round((x1 - x0) * margin), round((y1 - y0) * margin)
             patch = padded[y0 + padding - dy:y1 + padding + dy, x0 + padding - dx:x1 + padding + dx]
             search = cv2.resize(patch, (search_size, search_size), interpolation=cv2.INTER_AREA)
-            for template in templates:
-                size = template.shape[0]
-                scores = cv2.matchTemplate(search, template, cv2.TM_SQDIFF)
-                _, _, (x, y), _ = cv2.minMaxLoc(scores)
-                if _cover_pixels_match(search[y:y + size, x:x + size], template):
-                    hidden.add((row, col))
-                    break
-    return frozenset(hidden)
+            yield (row, col), search
+
+
+def _aligned_tile(search: np.ndarray, template: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
+    scores = cv2.matchTemplate(search, template, cv2.TM_SQDIFF, mask=mask)
+    _, _, (x, y), _ = cv2.minMaxLoc(scores)
+    height, width = template.shape[:2]
+    return search[y:y + height, x:x + width]
+
+
+def covered_cells(image: np.ndarray, board: Board, cover_dir: Path = DEFAULT_COVER_DIR) -> frozenset[tuple[int, int]]:
+    """Find cells whose pixels match any single-cell cover template."""
+    templates = []
+    try:
+        if cover_dir.is_dir():
+            for path in sorted(cover_dir.iterdir()):
+                if path.name.lower() == _PRIZE_TEMPLATE:
+                    continue
+                if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                    template = read_rgb(path)
+                    for size in _TILE_TEMPLATE_SIZES:
+                        tiles = cv2.resize(template, (size, size), interpolation=cv2.INTER_AREA)
+                        templates.append(tiles)
+    except (OSError, TreasureMapError, cv2.error) as exc:
+        raise CoverTemplateError("藏宝图封面模板读取失败，请检查 cover_images") from exc
+    if not templates:
+        raise CoverTemplateError("缺少藏宝图封面模板，请先在 cover_images 放入单格封面图")
+
+    return frozenset(
+        cell for cell, search in _cell_searches(image, board)
+        if any(_cover_pixels_match(_aligned_tile(search, template), template) for template in templates)
+    )
+
+
+def prize_cells(image: np.ndarray, board: Board, cover_dir: Path = DEFAULT_COVER_DIR) -> frozenset[tuple[int, int]]:
+    """Find special prize tiles using only the visible pixels of the prize template."""
+    path = cover_dir / _PRIZE_TEMPLATE
+    try:
+        with Image.open(path) as opened:
+            prize = ImageOps.exif_transpose(opened).convert("RGBA")
+    except FileNotFoundError:
+        return frozenset()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        _LOG.warning("无法读取特殊宝藏模板 %s", path, exc_info=True)
+        return frozenset()
+
+    templates = []
+    for size in _TILE_TEMPLATE_SIZES:
+        tile = np.asarray(prize.resize((size, size), Image.Resampling.BOX))
+        mask = (tile[..., 3] >= 224).astype(np.uint8)
+        if mask.any():
+            templates.append((tile[..., :3].copy(), mask))
+    if not templates:
+        return frozenset()
+
+    prizes = set()
+    for cell, search in _cell_searches(image, board):
+        for template, mask in templates:
+            aligned = _aligned_tile(search, template, mask)
+            matches = _matching_pixels(aligned, template)[mask != 0]
+            if np.count_nonzero(matches) * 100 >= matches.size * _PRIZE_MATCH_PERCENT:
+                prizes.add(cell)
+                break
+    return frozenset(prizes)
 
 
 class CellComparer:
