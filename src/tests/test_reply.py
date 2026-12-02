@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for L4 Reply modules."""
 
+import json
 import xml.etree.ElementTree as ET
+from unittest.mock import Mock
 
 from src.models.base import ChatMessage, SenderType
 from src.reply.generator import ReplyGenerator
@@ -86,6 +88,88 @@ class TestReplyGenerator:
         assert [message.text for message in root.findall("./history/message")] == ["Alice：旧消息"]
         assert [message.text for message in root.findall("./unread/message")] == ["Alice：新消息 <确认>"]
 
+    def test_prompt_guides_public_names_in_supportive_replies_without_a_profile(self):
+        gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)
+        unread = ChatMessage("终于打过了", "阿棠", SenderType.OTHER, "测试群")
+
+        root = ET.fromstring(gen._build_user_prompt([unread], [unread], is_group=True))
+        guard = "".join(root.find("./reply_guard").itertext())
+
+        assert "安慰、称赞或接住夸奖" in guard
+        assert "在正文自然叫一次" in guard
+        assert "普通闲聊和简短接话默认省略称呼" in guard
+        assert "独立称呼放在句首时用逗号" in guard
+        assert "个人档案中有当前群其他成员实际使用的记录" in guard
+        assert "本轮没有可用的称呼提示" in guard
+        assert root.find("./context/participant_memory") is None
+
+    def test_warm_group_reply_lets_model_place_the_nickname(self, monkeypatch):
+        class Model:
+            warm = True
+            reply = "@阿棠 一直排着也太磨人了"
+
+            def __init__(self):
+                self.routing_prompts = []
+
+            def chat(self, messages, **kwargs):
+                if "<skill_routing_request>" in messages[-1]["content"]:
+                    self.routing_prompts.append(messages[-1]["content"])
+                    return json.dumps({"skills": ["group_banter"], "warm_address": self.warm})
+                return json.dumps({"replies": [self.reply]}, ensure_ascii=False)
+
+        for key, value in {
+            "BOT_NAME": "团团", "BOT_AT_KEYWORD": "团团", "BUDDY_NAME": "阿序",
+            "ENABLE_SELF_REFINE": "0", "ENABLE_SKILLS": "1", "ENABLE_DIRECT_GROUP_REPLY": "1",
+            "FORCE_SKILL": "",
+        }.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setattr("src.reply.generator.AT_KEEP_RATE", 0)
+        model = Model()
+        memory = Mock()
+        memory.get_user_address.return_value = ""
+        memory.get_user_brief.return_value = ""
+        memory.get_group_memory.return_value = ""
+        gen = ReplyGenerator(llm_client=model, memory_engine=memory, tool_registry=_TEST_TOOL_REGISTRY)
+        message = ChatMessage("@团团 我排了一晚上还是没进去", "阿棠", SenderType.OTHER, "测试群")
+        assert gen.generate([message], [message], is_group=True) == ["一直排着也太磨人了"]
+        assert ET.fromstring(gen.last_user_prompt).find("./session/warm_reply_name") is None
+
+        memory.get_user_address.return_value = "棠哥"
+        for body in ("不愧是棠哥", "神了棠哥", "棠哥牛逼", "可怜的棠哥，这也太磨人了"):
+            model.reply = f"@阿棠 {body}"
+            assert gen.generate([message], [message], is_group=True) == [body]
+            assert ET.fromstring(gen.last_user_prompt).findtext("./session/warm_reply_name") == "棠哥"
+        memory.get_user_address.assert_called_with("阿棠", "测试群")
+
+        model.reply = "@阿棠 棠哥：这回是真够折腾的"
+        assert gen.generate([message], [message], is_group=True) == ["棠哥，这回是真够折腾的"]
+
+        previous = ChatMessage("棠哥，等了一晚上是挺磨人的", "自己", SenderType.SELF, "测试群")
+        model.reply = "@阿棠 难怪你都困了"
+        assert gen.generate([message], [previous, message], is_group=True) == ["难怪你都困了"]
+        assert ET.fromstring(gen.last_user_prompt).find("./session/warm_reply_name") is None
+
+        other = ChatMessage("我也在排", "小舟", SenderType.OTHER, "测试群")
+        assert gen.generate([other, message], [other, message], is_group=True) == ["难怪你都困了"]
+        assert ET.fromstring(gen.last_user_prompt).find("./session/warm_reply_name") is None
+
+        model.warm = False
+        assert gen.generate([message], [message], is_group=True) == ["难怪你都困了"]
+
+        gen.enable_skills = False
+        model.warm = True
+        model.reply = "@阿棠 可怜的棠哥，这也太磨人了"
+        assert gen.generate([message], [message], is_group=True) == ["可怜的棠哥，这也太磨人了"]
+        assert ET.fromstring(gen.last_user_prompt).findtext("./session/warm_reply_name") == "棠哥"
+        assert "<available_skills>" not in model.routing_prompts[-1]
+        assert gen.last_loaded_skills == []
+
+        calls = len(model.routing_prompts)
+        memory.get_user_address.return_value = ""
+        model.reply = "@阿棠 一直排着也太磨人了"
+        assert gen.generate([message], [message], is_group=True) == ["一直排着也太磨人了"]
+        assert len(model.routing_prompts) == calls
+
     def test_self_history_is_interleaved_and_also_forbidden_after_unread(self):
         gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)
         other = ChatMessage(
@@ -124,7 +208,8 @@ class TestReplyGenerator:
         assert guard.attrib == {"priority": "final", "enforcement": "hard"}
         assert "不得照抄其中的句子" in "".join(guard.itertext())
         assert "不得在已用的梗上继续加戏" in "".join(guard.itertext())
-        assert "明确 @ 你时必须回复，不得输出空 replies" in "".join(guard.itertext())
+        assert "明确 @ 你时可以回复，但不是必须有正文" in "".join(guard.itertext())
+        assert "名字、数字、玩法和已经说过的事实可以再用" in "".join(guard.itertext())
         assert [child.tag for child in root][-3:] == ["unread", "consumed_self_replies", "reply_guard"]
 
     def test_history_excludes_unread_by_identity_when_system_message_is_last(self):
@@ -165,7 +250,8 @@ class TestReplyGenerator:
 
         assert [child.tag for child in root][-1] == "reply_guard"
         guard_text = "".join(root.find("./reply_guard").itertext())
-        assert "要求停止交流" in guard_text
+        assert "别再回" in guard_text
+        assert "普通告别可以回一句很短的" in guard_text
         # OCR 常把昵称识别错，不再强制"纠正错误称呼"，避免把识别错误放大成回复
         assert "identity_provocation" not in guard_text
 
@@ -177,6 +263,24 @@ class TestReplyGenerator:
         assert ET.fromstring(prompt).tag == "instructions"
         assert "<available_skills>" not in prompt
         assert "<active_skill" not in prompt
+
+    def test_short_acknowledgement_is_kept(self):
+        gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)
+
+        assert gen._parse_replies('{"replies":["好的"]}') == ["好的"]
+
+    def test_persona_examples_follow_the_current_message(self):
+        gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)
+        unread = ChatMessage(
+            text="@囡囡 今天好累啊", sender="李桑", sender_type=SenderType.OTHER, chat_name="群",
+        )
+
+        prompt = gen._system_prompt(unreplied=[unread])
+        examples = ET.fromstring(prompt).find("examples")
+        incoming = [node.findtext("in") or "" for node in examples.findall("example")]
+
+        assert 4 <= len(incoming) <= 8
+        assert any("累" in text for text in incoming)
 
     def test_appended_sections_stay_before_final_reply_guard(self):
         gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)
@@ -260,13 +364,21 @@ class TestBedtimeContext:
         from datetime import datetime, timedelta
         now = datetime.now()
         window = ((now - timedelta(minutes=5)).time(), (now + timedelta(minutes=5)).time())
-        bedtime = self._prompt(window).find("./session/bedtime")
-        assert bedtime is not None
+        root = self._prompt(window)
+        bedtime = root.find("./session/bedtime")
+        state = root.find("./session/current_state")
+        assert bedtime is not None and state is not None
         assert f"你 {window[1]:%H:%M} 睡觉" in bedtime.text
+        assert "催大家" not in bedtime.text
+        assert state.attrib == {"mood": "犯困", "energy": "低"}
 
     def test_no_bedtime_outside_window(self):
         from datetime import datetime, timedelta
         now = datetime.now()
         window = ((now + timedelta(hours=1)).time(), (now + timedelta(hours=2)).time())
-        assert self._prompt(window).find("./session/bedtime") is None
-        assert self._prompt(None).find("./session/bedtime") is None
+        outside = self._prompt(window)
+        assert outside.find("./session/bedtime") is None
+        assert outside.find("./session/current_state").attrib == {"mood": "平静", "energy": "平常"}
+        unset = self._prompt(None)
+        assert unset.find("./session/bedtime") is None
+        assert unset.find("./session/current_state").attrib["energy"] == "平常"

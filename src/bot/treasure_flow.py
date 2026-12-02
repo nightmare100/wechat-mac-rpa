@@ -1,14 +1,22 @@
 """藏宝图指令：先于关键词流程，按人和群各自接收接下来的 3 张图片。"""
+import logging
 import re
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
 
 from src.models.base import ActionResult, ChatMessage, SenderType
-from src.treasure_map.models import TreasureMapError
+from src.treasure_map.models import CoverTemplateError, CoveredTreasureMapError, TreasureMapError
+from src.treasure_map.overlay import render_match_image
 from src.utils.chat_utils import _normalize_chat_name
 
+_LOG = logging.getLogger(__name__)
+_UPLOAD_GRACE_SECONDS = 120
 COMMANDS = {"藏宝图鉴别": "match", "藏宝图添加": "add"}
 IMAGE_SLOTS = 3
+MIN_CLOSEST_MATCH_PERCENT = 70
 _ACK = {
     "match": "收到，请发送接下来的 3 张藏宝图",
     "add": "收到，请发送接下来的 3 张要收录的藏宝图",
@@ -52,8 +60,13 @@ class TreasureFlow:
         self.send_image = send_image
         self.mark_replied = mark_replied
         self.sessions: dict[tuple[str, str], _Session] = {}
+        self._uploads: deque[tuple[float, TemporaryDirectory]] = deque()
 
     def handle(self, chat_name: str, messages: list[ChatMessage]) -> bool:
+        now = monotonic()
+        while self._uploads and self._uploads[0][0] <= now:
+            _, folder = self._uploads.popleft()
+            folder.cleanup()
         handled = False
         for message in sorted(messages, key=_stamp):
             command = _command(message)
@@ -98,21 +111,34 @@ class TreasureFlow:
     def _match(self, chat_name: str, path) -> tuple[str, bool]:
         try:
             result = self.library.match(path)
+        except CoverTemplateError as exc:
+            reply = str(exc)
+            return reply, self._deliver_text(chat_name, reply)
         except TreasureMapError:
             reply = "这张藏宝图处理失败"
             return reply, self._deliver_text(chat_name, reply)
         if result.status == "found" and result.path is not None:
-            return "匹配成功", self._deliver_image(chat_name, result.path)
-        if result.path is not None:
-            note = "最相似，未匹配成功"
-            if not self._deliver_text(chat_name, note):
-                return note, False
-            return note, self._deliver_image(chat_name, result.path)
-        return "未匹配成功", self._deliver_text(chat_name, "未匹配成功")
+            return self._deliver_match_image(chat_name, result.path, "匹配成功")
+        # 逐格比较中，inliers 是吻合格数，good_matches 是已翻开格数。
+        similarity = result.similarity
+        if result.path is None or similarity is None or similarity.good_matches <= 0:
+            return "未匹配成功", self._deliver_text(chat_name, "未匹配成功")
+        matched = similarity.inliers
+        opened = similarity.good_matches
+        if matched * 100 <= opened * MIN_CLOSEST_MATCH_PERCENT:
+            return "未匹配成功", self._deliver_text(chat_name, "未匹配成功")
+        percent = f"{matched / opened * 100:.1f}".removesuffix(".0")
+        note = f"相似匹配（匹配 {matched}/{opened} 格，{percent}%）"
+        if not self._deliver_text(chat_name, note):
+            return note, False
+        return self._deliver_match_image(chat_name, result.path, note)
 
     def _add(self, chat_name: str, path) -> tuple[str, bool]:
         try:
             result = self.library.add(path)
+        except (CoveredTreasureMapError, CoverTemplateError) as exc:
+            reply = str(exc)
+            return reply, self._deliver_text(chat_name, reply)
         except TreasureMapError:
             reply = "这张藏宝图处理失败"
             return reply, self._deliver_text(chat_name, reply)
@@ -122,5 +148,17 @@ class TreasureFlow:
     def _deliver_text(self, chat_name: str, text: str) -> bool:
         return _delivered(self.send_text(chat_name, text))
 
-    def _deliver_image(self, chat_name: str, image_path) -> bool:
-        return _delivered(self.send_image(chat_name, image_path))
+    def _deliver_match_image(self, chat_name: str, image_path: Path, reply: str) -> tuple[str, bool]:
+        try:
+            folder = TemporaryDirectory(prefix="treasure-map-")
+            target = Path(folder.name) / "藏宝图.png"
+            render_match_image(image_path, target, cover_dir=self.library.cover_dir)
+        except (OSError, TreasureMapError):
+            _LOG.exception("藏宝图回图生成失败")
+            reply = "藏宝图回图生成失败"
+            return reply, self._deliver_text(chat_name, reply)
+        try:
+            return reply, _delivered(self.send_image(chat_name, target))
+        finally:
+            # WeChat can still be reading the pasted file after the send call returns.
+            self._uploads.append((monotonic() + _UPLOAD_GRACE_SECONDS, folder))

@@ -10,6 +10,14 @@ class TreasureMapError(RuntimeError):
     """An image or treasure map library operation could not be completed."""
 
 
+class CoveredTreasureMapError(TreasureMapError):
+    """The map still contains unopened cells and cannot be added."""
+
+
+class CoverTemplateError(TreasureMapError):
+    """Cover templates are missing or unreadable."""
+
+
 @dataclass(frozen=True)
 class FeatureSet:
     source: Path

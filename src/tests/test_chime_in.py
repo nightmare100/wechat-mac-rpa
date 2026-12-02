@@ -36,7 +36,10 @@ def _run(gen, msg):
 
 @pytest.fixture(autouse=True)
 def no_self_refine(monkeypatch):
+    import src.reply.generator as gen_mod
+
     monkeypatch.setenv("ENABLE_SELF_REFINE", "0")
+    monkeypatch.setattr(gen_mod, "AT_KEEP_RATE", 0.0)
 
 
 def test_chime_in_starts_cooldown_and_blocks_next_chime_in():
@@ -214,3 +217,133 @@ def test_unattributed_quote_matches_only_reliable_self_history(quote, own_text, 
     msg.quoted_text = quote
     own = ChatMessage(text=own_text, sender="自己", sender_type=SenderType.SELF, chat_name=own_chat)
     assert _quotes_self(msg, [own]) is expected
+
+
+@pytest.mark.parametrize("chime,direct,expected", [
+    ("0", "1", ["甲", "乙"]),
+    ("1", "0", ["丙"]),
+    ("0", "0", []),
+    ("1", "1", ["甲", "乙", "丙"]),
+])
+def test_group_reply_switches_filter_incoming_routes(monkeypatch, chime, direct, expected):
+    monkeypatch.setenv("ENABLE_CHIME_IN", chime)
+    monkeypatch.setenv("ENABLE_DIRECT_GROUP_REPLY", direct)
+    monkeypatch.setenv("BOT_AT_KEYWORD", "囡囡")
+    monkeypatch.setenv("BOT_NAME", "囡囡")
+    gen = _gen()
+    mention = _m("甲", "@囡囡 在吗")
+    quote = _m("乙", "说得对")
+    quote.quoted_text = "囡囡：上一条"
+    ordinary = _m("丙", "今天运气不错")
+    messages = [mention, quote, ordinary]
+    assert [m.sender for m in gen.group_reply_candidates("群", messages, [])] == expected
+
+
+def test_chime_off_is_enforced_even_after_cooldown(monkeypatch):
+    monkeypatch.setenv("ENABLE_CHIME_IN", "0")
+    gen = _gen()
+    assert not gen.chime_in_allowed("群")
+    assert _run(gen, _m("得闲射击", "100 抽 5 件套")) == []
+    assert gen.followup.candidates("群") == []
+
+
+def test_chime_followup_rounds_and_blocked_after_other_messages():
+    gen = _gen()
+    gen.followup.randint = lambda a, b: 1
+    first = _m("得闲射击", "100 抽 5 件套")
+    assert _run(gen, first)
+    assert gen.followup.candidates("群") == [("得闲射击", 1)]
+    # 立即接话消耗完额度即清空；下一轮在冷却期内被拦住
+    assert _run(gen, _m("得闲射击", "哈哈 运气好"))
+    assert gen.followup.candidates("群") == []
+    assert _run(gen, _m("得闲射击", "再来一把")) == []
+    assert gen.last_chime_in_dropped is True
+
+    # 重新放行一次插话后，若中间插了超过上限的其他人消息，冷却期内也不允许免 CD 接话
+    from src.reply.generator import FOLLOWUP_MAX_OTHER_MESSAGES
+
+    gen.chime_in_last["群"] -= gen.chime_in_cooldown + 1
+    assert _run(gen, _m("得闲射击", "又出货了"))
+    self_msg = ChatMessage(text="@得闲射击 欧皇", sender="自己", sender_type=SenderType.SELF, chat_name="群")
+    next_msg = _m("得闲射击", "顺便问下")
+    history = [self_msg] + [_m(f"路人{i}", str(i)) for i in range(FOLLOWUP_MAX_OTHER_MESSAGES + 1)] + [next_msg]
+    assert gen.generate([next_msg], history, is_group=True) == []
+    assert gen.last_chime_in_dropped is True
+
+
+def test_chime_in_blocks_at_other_person_without_starting_cooldown():
+    gen = _gen('{"replies":["@2kk 快把手机藏好"],"chime_in":true}')
+    # 2kk 定向 @别人，主动插话应被拦截，且不消耗冷却时间
+    at_other = _m("2kk", "@余乐无忧（心享）\u2005主管来了")
+    assert _run(gen, at_other) == []
+    assert gen.last_chime_in_dropped is True
+    assert "群" not in gen.chime_in_last
+
+    # 包含邮箱（非 @别人）的普通消息不受影响，正常放行主动插话
+    email_msg = _m("2kk", "联系 test@example.com 抽到红装了")
+    assert _run(gen, email_msg) == ["快把手机藏好"]
+
+    # @Bot 自己仍正常直接回复，不被拦截
+    gen2 = _gen('{"replies":["@2kk 在呀"]}')
+    at_bot = _m("2kk", "@『宵桜』囡囡 在吗")
+    assert _run(gen2, at_bot) == ["在呀"]
+
+
+def test_chime_in_quiet_hours_blocks_only_chime_in(monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.setenv("CHIME_IN_QUIET_HOURS", "00:30-07:30")
+    gen = _gen()
+
+    # 深夜静默时段内：不允许主动插话，且不消耗冷却
+    assert gen.in_chime_in_quiet_hours("群", now=datetime(2026, 11, 26, 1, 23)) is True
+    assert gen.chime_in_allowed("群", now=datetime(2026, 11, 26, 1, 23)) is False
+    assert gen.chime_in_allowed("群", now=datetime(2026, 11, 26, 3, 31)) is False
+    # 白天/晚间正常时段：允许主动插话
+    assert gen.in_chime_in_quiet_hours("群", now=datetime(2026, 11, 26, 0, 29)) is False
+    assert gen.chime_in_allowed("群", now=datetime(2026, 11, 26, 7, 30)) is True
+    assert gen.chime_in_allowed("群", now=datetime(2026, 11, 26, 18, 10)) is True
+
+    # 强制模拟当前处于深夜静默时段：主动插话在入口层即被过滤（不调 LLM），@Bot 直接回复照常放行
+    monkeypatch.setattr(gen, "in_chime_in_quiet_hours", lambda chat_name="", now=None: True)
+    msg = _m("既梦", "红歪了一个")
+    at_bot = _m("相缺", "@『宵桜』囡囡 在吗")
+    assert gen.group_reply_candidates("群", [msg, at_bot], [msg, at_bot]) == [at_bot]
+    assert "<chime_in_allowed>false</chime_in_allowed>" in gen._build_user_prompt([msg], [msg], is_group=True)
+    assert _run(gen, msg) == []
+    assert gen.last_chime_in_dropped is True
+    assert "群" not in gen.chime_in_last
+
+    gen.llm_client.content = '{"replies":["@相缺 在哒"],"chime_in":true}'
+    assert _run(gen, at_bot) == ["在哒"]
+
+
+def test_chime_in_quiet_hours_default_and_group_override(monkeypatch):
+    from datetime import datetime
+
+    # 未配置环境变量时默认启用 00:30-07:30
+    monkeypatch.delenv("CHIME_IN_QUIET_HOURS", raising=False)
+    gen_default = _gen()
+    assert gen_default.chime_in_allowed("群", now=datetime(2026, 11, 26, 2, 0)) is False
+    assert gen_default.chime_in_allowed("群", now=datetime(2026, 11, 26, 12, 0)) is True
+
+    # 支持通过 group_config 按群关闭（字符串 "off" 或布尔 False）或自定义静默时段
+    class _GroupCfg:
+        def is_enabled(self, chat_name, key, default=True):
+            return default
+
+        def get(self, chat_name, key, default=None):
+            if key == "chime_in_quiet_hours":
+                if chat_name == "不眠群":
+                    return "off"
+                if chat_name == "布尔关闭群":
+                    return False
+                if chat_name == "早睡群":
+                    return "23:00-08:00"
+            return default
+
+    gen_default.group_config = _GroupCfg()
+    assert gen_default.chime_in_allowed("不眠群", now=datetime(2026, 11, 26, 2, 0)) is True
+    assert gen_default.chime_in_allowed("布尔关闭群", now=datetime(2026, 11, 26, 2, 0)) is True
+    assert gen_default.chime_in_allowed("早睡群", now=datetime(2026, 11, 26, 23, 15)) is False
+    assert gen_default.chime_in_allowed("早睡群", now=datetime(2026, 11, 26, 8, 5)) is True

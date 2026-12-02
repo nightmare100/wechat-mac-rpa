@@ -14,7 +14,6 @@ from src.action.chat_opener import ChatOpener
 from src.action.login_recovery import LoginRecoveryStatus, WeChatLoginHandler
 from src.action.message_sender import WeChatMessageSender
 from src.bot.fixed_flow import FixedFlow
-from src.bot.treasure_flow import TreasureFlow
 from src.bot.scheduled_push import ScheduledPusher, load_mood_styles, load_rate_jitter
 from src.utils.time_window import in_sleep_window, parse_sleep_hours
 from src.capture.window_capture import WeChatNotReadyError
@@ -62,7 +61,7 @@ class WeChatBot:
         if _quotes_self(message, history):
             return True
         followup = getattr(self.generator, "followup", None)
-        candidates = followup.keyword_candidates(chat_name) if followup is not None else []
+        candidates = followup.keyword_candidates(chat_name, history=history) if followup is not None else []
         if not isinstance(candidates, (list, tuple)):
             return False
         return any(_same_person(message.sender, sender) for sender, _ in candidates)
@@ -114,7 +113,28 @@ class WeChatBot:
                     ))
         return True
 
+    def _treasure_map_global_enabled(self) -> bool:
+        return os.environ.get("ENABLE_TREASURE_MAP", "0").strip().lower() in ("1", "true", "yes", "on")
+
+    def _guild_excel_global_enabled(self) -> bool:
+        return os.environ.get("ENABLE_GUILD_MONSTER_EXCEL", "0").strip() == "1"
+
+    def _relationship_evaluator_global_enabled(self) -> bool:
+        return os.environ.get("ENABLE_RELATIONSHIP_EVALUATOR", "1").strip().lower() in ("1", "true", "yes", "on")
+
+    def _group_feature_enabled(self, chat_name: str, key: str, default: bool) -> bool:
+        cfg = getattr(self, "group_config", None)
+        if cfg is None or not chat_name:
+            return default
+        return cfg.is_enabled(chat_name, key, default=default)
+
     def _build_treasure_flow(self):
+        global_enabled = self._treasure_map_global_enabled()
+        cfg = getattr(self, "group_config", None)
+        enabled = cfg.any_group_enabled("treasure_map", global_enabled) if cfg is not None else global_enabled
+        if not enabled:
+            return None
+        from src.bot.treasure_flow import TreasureFlow
         from src.treasure_map import TreasureMapLibrary
         from src.treasure_map.cli import DEFAULT_CACHE_DIR, DEFAULT_LIBRARY_DIR
 
@@ -146,18 +166,166 @@ class WeChatBot:
         return target
 
     def _send_image(self, chat_name: str, image_path) -> ActionResult:
+        return self._send_file_to_chat(chat_name, image_path)
+
+    def _send_file_to_chat(self, chat_name: str, file_path) -> ActionResult:
         if not self._prepare_send_target(chat_name):
             return ActionResult(success=False, error="无法打开或校验目标聊天")
-        return self.sender.send_file(str(image_path), chat_name=chat_name)
+        return self.sender.send_file(str(file_path), chat_name=chat_name)
 
     def _handle_treasure_flow(self, chat_name, messages, tick_id):
         flow = getattr(self, "treasure_flow", None)
         if flow is None:
             return False
+        if not self._group_feature_enabled(chat_name, "treasure_map", self._treasure_map_global_enabled()):
+            return False
         handled = flow.handle(chat_name, messages)
         if handled:
             self.logger.info("[Treasure] chat=%s", chat_name)
         return handled
+
+    @staticmethod
+    def _parse_non_negative_int_env(name: str, default: int) -> int:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return default
+
+    def _in_send_backoff(self, chat_name: str, now: Optional[float] = None) -> bool:
+        until = getattr(self, "_chat_send_backoff_until", {}).get(chat_name, 0.0)
+        if not until:
+            return False
+        return (time.time() if now is None else now) < until
+
+    def _record_send_outcome(
+        self,
+        chat_name: str,
+        *,
+        succeeded: bool,
+        send_failed: bool,
+        unreplied: list[ChatMessage],
+        now: Optional[float] = None,
+    ) -> bool:
+        """更新发送失败计数与退避；返回 True 表示单批失败达上限，应标记已处理不再死循环。"""
+        if not hasattr(self, "_consecutive_send_failures"):
+            self._consecutive_send_failures = 0
+        if not hasattr(self, "_chat_send_failures"):
+            self._chat_send_failures = {}
+        if not hasattr(self, "_chat_send_backoff_until"):
+            self._chat_send_backoff_until = {}
+
+        if succeeded:
+            self._consecutive_send_failures = 0
+            self._chat_send_failures.pop(chat_name, None)
+            self._chat_send_backoff_until.pop(chat_name, None)
+            return False
+
+        if not send_failed:
+            return False
+
+        ts = time.time() if now is None else now
+        self._consecutive_send_failures += 1
+        chat_fails = self._chat_send_failures.get(chat_name, 0) + 1
+        self._chat_send_failures[chat_name] = chat_fails
+
+        backoff_sec = min(60.0, 15.0 * (2 ** (chat_fails - 1)))
+        self._chat_send_backoff_until[chat_name] = ts + backoff_sec
+
+        max_total = getattr(self, "_max_consecutive_send_failures", 5)
+        if max_total > 0 and self._consecutive_send_failures >= max_total:
+            msg = (
+                f"[Bot] 连续发送失败达到上限 ({self._consecutive_send_failures}/{max_total})，"
+                f"疑似微信窗口/焦点异常，自动停止主循环以防空耗 Token"
+            )
+            self.logger.error(msg)
+            print(f"\n🛑 {msg}")
+            self.running = False
+
+        retry_limit = getattr(self, "_send_retry_limit", 3)
+        if retry_limit > 0 and chat_fails >= retry_limit:
+            self.logger.warning(
+                "[Bot] '%s' 连续发送失败 %d 次（已达单批重试上限 %d），放弃该批未读以防死循环",
+                chat_name, chat_fails, retry_limit,
+            )
+            self._chat_send_failures.pop(chat_name, None)
+            self._chat_send_backoff_until.pop(chat_name, None)
+            for m in unreplied:
+                self.global_store.mark_replied(chat_name, m, "")
+            return True
+
+        self.logger.info(
+            "[Bot] 发送失败 (%d/%d，全局连续 %d/%d)，退避 %.0fs 后重试 %s",
+            chat_fails, retry_limit, self._consecutive_send_failures, max_total, backoff_sec, chat_name,
+        )
+        return False
+
+    def _enrich_target_images(
+        self,
+        chat_name: str,
+        to_reply: list[ChatMessage],
+        all_messages: list[ChatMessage],
+        is_group: bool,
+    ) -> int:
+        """仅在存在明确回复目标（非主动插话）且该目标发了图片时，按需调用 VLM 识别图片。"""
+        describer = getattr(self, "image_describer", None)
+        if describer is None or not to_reply:
+            return 0
+        global_enabled = describer.enabled
+        if is_group:
+            if not self._group_feature_enabled(chat_name, "image_understanding", global_enabled):
+                return 0
+        elif not global_enabled:
+            return 0
+
+        client = getattr(self.perception, "client", None)
+        if client is None or not hasattr(client, "read_bytes"):
+            return 0
+
+        if is_group:
+            trigger_fn = getattr(self.generator, "direct_reply_triggers", None)
+            if not callable(trigger_fn):
+                return 0
+            target_msgs = trigger_fn(chat_name, to_reply, all_messages)
+        else:
+            target_msgs = [m for m in to_reply if m.sender_type == SenderType.OTHER]
+
+        if not target_msgs:
+            return 0
+
+        return describer.enrich_messages(
+            chat_name,
+            to_reply,
+            all_messages,
+            target_msgs,
+            reader=client.read_bytes,
+        )
+
+    def _enrich_chime_in_images(
+        self,
+        chat_name: str,
+        target_msgs: list[ChatMessage],
+        to_reply: list[ChatMessage],
+        all_messages: list[ChatMessage],
+    ) -> int:
+        """主动插话确定要回且未在冷却中时，仅对插话目标发出的未解析图片按需调用 VLM。"""
+        describer = getattr(self, "image_describer", None)
+        if describer is None or not target_msgs or not to_reply:
+            return 0
+        if not self._group_feature_enabled(chat_name, "image_understanding", describer.enabled):
+            return 0
+        client = getattr(self.perception, "client", None)
+        if client is None or not hasattr(client, "read_bytes"):
+            return 0
+        return describer.enrich_messages(
+            chat_name,
+            to_reply,
+            all_messages,
+            target_msgs,
+            reader=client.read_bytes,
+        )
 
     def __init__(self, profile=None, on_message: Optional[Callable] = None, llm_client=None,
                  debug_mode: bool = False, use_openclaw: bool = True, perception=None,
@@ -216,6 +384,44 @@ class WeChatBot:
         if self.voice_reply_config is not None:
             mode = "dry_run（只记日志）" if self.voice_reply_config.dry_run else "正式发送"
             print(f"  • 回复语音: 已启用，{mode}")
+        from src.bot.group_config import GroupConfig
+        from src.reply.sticker_policy import StickerPolicy, load_sticker_reply_config
+        self.group_config = GroupConfig()
+        # 群聊表情包回复（配置见 data/sticker_reply.json，素材目录见 data/stickers/<标签>/）
+        self.sticker_reply_config = load_sticker_reply_config()
+        sticker_prompt = ""
+        if self.sticker_reply_config is not None:
+            sticker_prompt_path = Path(__file__).parent.parent.parent / "prompts" / "sticker_reply.md"
+            if sticker_prompt_path.exists():
+                sticker_prompt = sticker_prompt_path.read_text(encoding="utf-8")
+            else:
+                self.logger.error("[StickerReply] 缺少 prompts/sticker_reply.md，表情包回复不启用")
+                self.sticker_reply_config = None
+        self.sticker_policy: Optional[StickerPolicy] = (
+            StickerPolicy(self.sticker_reply_config) if self.sticker_reply_config is not None else None
+        )
+        if self.sticker_reply_config is not None:
+            mode = "dry_run（只记日志）" if self.sticker_reply_config.dry_run else "正式发送"
+            tags = self.sticker_policy.available_tags() if self.sticker_policy else []
+            print(f"  • 表情包回复: 已启用，{mode}（可用标签: {', '.join(tags) if tags else '无'}）")
+        from src.reply.relationship_store import RelationshipEngine
+        from src.reply.relationship_evaluator import RelationshipEvaluator
+        from src.reply.mood_engine import MoodEngine
+        self.relationship_engine = RelationshipEngine()
+        self.mood_engine = MoodEngine()
+        enable_rel_eval = self.group_config.any_group_enabled(
+            "relationship_evaluator", self._relationship_evaluator_global_enabled()
+        )
+        self.relationship_evaluator: Optional[RelationshipEvaluator] = (
+            RelationshipEvaluator(
+                self.relationship_engine, llm_client=actual_llm, mood_engine=self.mood_engine
+            )
+            if (enable_rel_eval and actual_llm is not None) else None
+        )
+        if self.relationship_evaluator is not None:
+            self.relationship_evaluator.start()
+        from src.perception.image_describer import ImageDescriber
+        self.image_describer = ImageDescriber()
         self.generator = ReplyGenerator(
             llm_client=actual_llm,
             memory_engine=self.memory_engine,
@@ -223,25 +429,53 @@ class WeChatBot:
             judge_worker=judge_worker,
             enable_timestamps=True,
             voice_prompt=voice_prompt,
+            group_config=self.group_config,
+            sticker_prompt=sticker_prompt,
+            sticker_tags_provider=self.sticker_policy.available_tags if self.sticker_policy is not None else None,
+            relationship_engine=self.relationship_engine,
+            mood_engine=self.mood_engine,
         )
         self.generator._system_prompt()  # persona 占位符（BOT_NAME 等）未配置时启动即报错
         self.sender = WeChatMessageSender(silent_mode=os.environ.get("WECHAT_SILENT_MODE") == "1")
         self.treasure_flow = self._build_treasure_flow()
-        # 定时推送：目标群为 SILENT_WHITELIST，配置见 src/bot/scheduled_push.py
+        self.study_quiz_flow = None
+        if os.environ.get("ENABLE_STUDY_QUIZ", "0").strip() == "1":
+            from src.bot.study_quiz import StudyQuizFlow
+            from src.study_quiz.bank import DEFAULT_ROOT, QuestionBank
+
+            root = Path(os.environ.get("STUDY_QUIZ_PDF_DIR", "").strip() or DEFAULT_ROOT).expanduser()
+            self.study_quiz_flow = StudyQuizFlow(QuestionBank(root), self._send_text, self._send_image)
+        self.guild_excel_flow = None
+        if self.group_config.any_group_enabled("guild_excel", self._guild_excel_global_enabled()):
+            if getattr(self.perception, "source_name", None) == "tracememo":
+                from src.bot.guild_excel import GuildExcelFlow
+                self.guild_excel_flow = GuildExcelFlow(
+                    self.perception, self._send_text, self._send_file_to_chat, group_config=self.group_config
+                )
+            else:
+                self.logger.warning("公会 Excel 指令需要使用 TraceMemo 模式")
+        # 定时推送：目标群为 SILENT_WHITELIST 中开启 scheduled_push 的群（默认全开），配置见 src/bot/scheduled_push.py
+        push_groups = [
+            g for g in sorted(self.sender._silent_whitelist)
+            if self.group_config.is_enabled(g, "scheduled_push", default=True)
+        ]
         self.scheduled_pusher = ScheduledPusher(
-            groups=sorted(self.sender._silent_whitelist),
+            groups=push_groups,
             open_chat=ChatOpener(self.perception).open,
             send=self.send_to_chat,
             send_voice=self._send_voice_line,
             last_activity=self.global_store.last_message_time,
         )
         # 休眠时段（.env 的 SLEEP_HOURS），见 src/utils/time_window.py
+        self.ignore_sleep_hours = os.environ.get("IGNORE_SLEEP_HOURS", "0").strip() == "1"
         try:
             self.sleep_window = parse_sleep_hours(os.environ.get("SLEEP_HOURS", ""))
         except ValueError as e:
             print(f"  ⚠️ {e}，不启用休眠")
             self.sleep_window = None
-        if self.sleep_window is not None:
+        if self.ignore_sleep_hours:
+            print("  • 休眠: 已忽略配置时段（继续轮询和定时推送）")
+        elif self.sleep_window is not None:
             start, end = self.sleep_window
             print(f"  • 休眠: {start:%H:%M}-{end:%H:%M}（停止轮询和定时推送，醒来不回积压消息）")
         if self.generator.bedtime_window is not None:
@@ -333,6 +567,15 @@ class WeChatBot:
 
         # 服务号/公众号列表恢复冷却
         self._last_recovery_time: float = 0.0
+
+        # 发送失败退避与连续失败熔断退出（防止微信窗口/焦点异常时无限重试空耗 LLM Token）
+        self._consecutive_send_failures: int = 0
+        self._chat_send_failures: dict[str, int] = {}
+        self._chat_send_backoff_until: dict[str, float] = {}
+        self._send_retry_limit: int = self._parse_non_negative_int_env("BOT_SEND_RETRY_LIMIT", 3)
+        self._max_consecutive_send_failures: int = self._parse_non_negative_int_env(
+            "BOT_MAX_CONSECUTIVE_SEND_FAILURES", 5
+        )
 
         # 全局状态持久化目录
         project_root = Path(__file__).parent.parent.parent
@@ -555,6 +798,29 @@ class WeChatBot:
                 message_details=msg_dicts,
             )
 
+            guild_excel = getattr(self, "guild_excel_flow", None)
+            guild_excel_allowed = (
+                guild_excel is not None
+                and is_group
+                and self._group_feature_enabled(chat_name, "guild_excel", self._guild_excel_global_enabled())
+            )
+            if (guild_excel_allowed
+                    and (not self.sender.silent_mode or self.sender.in_silent_whitelist(chat_name))
+                    and chat_name not in {_normalize_chat_name(c) for c in self.no_reply_chats}):
+                guild_excel.poll(chat_name)
+
+            study_quiz = getattr(self, "study_quiz_flow", None)
+            study_quiz_allowed = False
+            if study_quiz is not None and is_group:
+                from src.bot.study_quiz import study_quiz_enabled
+
+                study_quiz_allowed = (
+                    study_quiz_enabled(self.group_config, chat_name)
+                    and (not self.sender.silent_mode or self.sender.in_silent_whitelist(chat_name))
+                    and chat_name not in {_normalize_chat_name(c) for c in self.no_reply_chats}
+                )
+                study_quiz.poll(chat_name, result.chatroom_id, allowed=study_quiz_allowed)
+
             if not unreplied:
                 self.logger.log_decision(tick_id, should_reply=False, reason="无未回复消息", latest_text="")
                 self.debug_logger.log_action("none", action_input="", success=False, error="无未回复消息")
@@ -628,12 +894,55 @@ class WeChatBot:
                 self.debug_logger.log_action("none", action_input="", success=False, error="上线静默中")
                 return
 
+            if study_quiz_allowed:
+                for msg in to_reply:
+                    reply = study_quiz.handle(chat_name, msg, result.chatroom_id)
+                    if reply is not None:
+                        self.global_store.mark_replied(chat_name, msg, reply)
+                        return
+
+            if guild_excel_allowed:
+                for msg in to_reply:
+                    reply = guild_excel.handle(chat_name, msg)
+                    if reply is not None:
+                        self.global_store.mark_replied(chat_name, msg, reply)
+                        return
+
             # 藏宝图指令优先于关键词；每个人在每个群里单独计接下来的 3 张图。
             if self._handle_treasure_flow(chat_name, to_reply, tick_id):
                 return
 
+            all_messages = getattr(state, "messages", [])
+            if not isinstance(all_messages, list):
+                all_messages = []
+            direct_checker = getattr(self.generator, "is_direct_group_reply_enabled", None)
+            chime_checker = getattr(self.generator, "is_chime_in_enabled", None)
+            direct_reply_disabled = is_group and (
+                (not direct_checker(chat_name)) if callable(direct_checker)
+                else getattr(self.generator, "enable_direct_group_reply", True) is False
+            )
+            chime_in_disabled = is_group and (
+                (not chime_checker(chat_name)) if callable(chime_checker)
+                else getattr(self.generator, "enable_chime_in", True) is False
+            )
+            if direct_reply_disabled or chime_in_disabled:
+                eligible = self.generator.group_reply_candidates(chat_name, to_reply, all_messages)
+                eligible_ids = {id(msg) for msg in eligible}
+                blocked = [msg for msg in to_reply if id(msg) not in eligible_ids]
+                for msg in blocked:
+                    self.global_store.mark_replied(chat_name, msg, "")
+                blocked_ids = {id(msg) for msg in blocked}
+                unreplied = [msg for msg in unreplied if id(msg) not in blocked_ids]
+                to_reply = eligible
+                if not to_reply:
+                    self.logger.log_decision(
+                        tick_id, should_reply=False, reason="群聊回复开关已关闭对应入口",
+                        latest_text=blocked[-1].text,
+                    )
+                    return
+
             # 固定流程优先；只消费命中的消息，其余未读留待下一轮。
-            if self._handle_fixed_flow(chat_name, to_reply, tick_id):
+            if not direct_reply_disabled and self._handle_fixed_flow(chat_name, to_reply, tick_id):
                 return
 
             # 群里没 @ 我时，等对方连发的几条说完再一起回
@@ -645,12 +954,26 @@ class WeChatBot:
                 self.debug_logger.log_action("none", action_input="", success=False, error="等对方说完再回")
                 return
 
+            # 发送失败退避期内不再重复调 LLM，避免微信异常时死循环空耗 Token
+            if self._in_send_backoff(chat_name):
+                self.logger.log_decision(
+                    tick_id, should_reply=False, reason="发送失败退避中",
+                    latest_text=unreplied[-1].text if unreplied else "",
+                )
+                return
+
+            # 仅在有明确 target（非主动插话）且 target 发了图片时，按需补全图片视觉描述
+            self._enrich_target_images(chat_name, to_reply, all_messages, is_group)
+
             # 传递完整消息上下文 + 所有未读消息，让 AI 生成多条回复
-            all_messages = getattr(state, "messages", [])
-            if not isinstance(all_messages, list):
-                all_messages = []
             t_gen_start = time.time()
-            replies = self.generator.generate(to_reply, all_messages, is_group=is_group, tick_id=tick_id)
+            replies = self.generator.generate(
+                to_reply,
+                all_messages,
+                is_group=is_group,
+                tick_id=tick_id,
+                chime_in_image_enricher=self._enrich_chime_in_images if is_group else None,
+            )
             t_gen_ms = (time.time() - t_gen_start) * 1000
             self.logger.info(f"[Perf][Tick] LLM generate total={t_gen_ms:.0f}ms replies={len(replies)}")
             reply_text = " | ".join(replies) if replies else ""
@@ -813,11 +1136,36 @@ class WeChatBot:
             send_skipped = False  # 静默模式跳过（非真实失败），应视为已处理避免卡循环
             sent_replies = []
             voiced = False
-            if self.voice_policy is not None and is_group:
+            voice_allowed = (
+                self.voice_policy is not None
+                and is_group
+                and self._group_feature_enabled(chat_name, "voice_reply", True)
+            )
+            decision = None
+            voice_target_msg = to_reply[-1] if to_reply else None
+            if to_reply:
+                _rtargets = getattr(self.generator, "last_reply_targets", None) or []
+                if _rtargets and _rtargets[0] and getattr(self, "relationship_engine", None) is not None:
+                    matched_voice_msg = self.relationship_engine._reply_target_msg(
+                        replies[0] if replies else "", to_reply, target_hint=_rtargets[0]
+                    )
+                    if matched_voice_msg is not None:
+                        voice_target_msg = matched_voice_msg
+            if voice_allowed:
                 decision = self.voice_policy.decide(
-                    chat_name, to_reply[-1].sender if to_reply else "", replies,
+                    chat_name, voice_target_msg.sender if voice_target_msg else "", replies,
                     getattr(self.generator, "last_voice_meta", None), datetime.now(),
                 )
+                # 心情与语音一致性：犯困/不耐烦/小郁闷时抑制主动发元气语音
+                mood_engine = getattr(self, "mood_engine", None)
+                if decision.send_voice and decision.scene != "要听语音" and mood_engine is not None:
+                    from src.reply.relationship_store import make_chat_key, make_user_key
+                    m_ckey = make_chat_key(chat_name, getattr(voice_target_msg, "chatroom_id", None) if voice_target_msg else None)
+                    m_ukey = make_user_key(voice_target_msg.sender, getattr(voice_target_msg, "sender_wxid", None)) if voice_target_msg else None
+                    in_bed = in_sleep_window(getattr(self.generator, "bedtime_window", None), datetime.now())
+                    if not mood_engine.allows_upbeat_voice(m_ckey, user_key=m_ukey, in_bedtime=in_bed):
+                        decision.send_voice = False
+                        decision.reason = "当前心情/精力不适合主动发欢快语音"
                 self.logger.info("[VoiceReply] chat=%s sender=%s scene=%s decision=%s reason=%s",
                                  chat_name, to_reply[-1].sender if to_reply else "", decision.scene or "-",
                                  "发" if decision.send_voice else "不发", decision.reason)
@@ -850,7 +1198,65 @@ class WeChatBot:
                         # 主动场合发原回复（保留 @）；要听语音时原回复是拒绝，改发答应的那句
                         if decision.scene == "要听语音":
                             replies = [decision.text]
-            for i, reply in enumerate([] if voiced else replies):
+            sticker_policy = getattr(self, "sticker_policy", None)
+            sticker_config = getattr(self, "sticker_reply_config", None)
+            sticker_allowed = (
+                sticker_policy is not None
+                and sticker_config is not None
+                and is_group
+                and self._group_feature_enabled(chat_name, "sticker_reply", True)
+            )
+            sticker_decision = None
+            sticker_replaced = False
+            sticker_sent = False
+            if sticker_allowed:
+                sticker_decision = sticker_policy.decide(
+                    chat_name,
+                    replies,
+                    getattr(self.generator, "last_sticker_meta", None),
+                    voiced=voiced,
+                    now=datetime.now(),
+                )
+                self.logger.info(
+                    "[StickerReply] chat=%s tag=%s mode=%s decision=%s reason=%s",
+                    chat_name,
+                    sticker_decision.tag or "-",
+                    sticker_decision.mode or "-",
+                    "发" if sticker_decision.send_sticker else "不发",
+                    sticker_decision.reason,
+                )
+                if sticker_decision.send_sticker and sticker_config.dry_run:
+                    self.logger.info(
+                        "[StickerReply] 本会发表情: mode=%s tag=%s file=%s",
+                        sticker_decision.mode,
+                        sticker_decision.tag,
+                        sticker_decision.image_path,
+                    )
+                elif sticker_decision.send_sticker and sticker_decision.mode == "replace" and sticker_decision.image_path:
+                    img_result = self._send_image(chat_name, sticker_decision.image_path)
+                    if img_result.success:
+                        sticker_replaced = True
+                        sticker_sent = True
+                        tagged = f"[表情包: {sticker_decision.tag}]"
+                        sent_replies.append(tagged)
+                        self.logger.log_send(tick_id, success=True, text=tagged)
+                        self.debug_logger.log_action("send", action_input=tagged, success=True)
+                        chat_state = self.global_store.chats.get(chat_name)
+                        if chat_state is not None:
+                            chat_state.pending_self_messages.append(ChatMessage(
+                                text=tagged, sender="自己", sender_type=SenderType.SELF,
+                                chat_name=chat_name, replied=True, reply_text=tagged,
+                                reply_time=time.time(), message_type="text",
+                            ))
+                    elif img_result.skipped:
+                        tagged = f"[表情包: {sticker_decision.tag}]"
+                        self.logger.log_send(tick_id, success=False, text=tagged, error=img_result.error)
+                        self.debug_logger.log_action("send", action_input=tagged, success=False, error=img_result.error or "")
+                        send_skipped = True
+                    else:
+                        self.logger.warning("[StickerReply] 替代模式发图失败，回退发文字: %s", img_result.error)
+
+            for i, reply in enumerate([] if (voiced or sticker_replaced or send_skipped) else replies):
                 action_result = self._send_text(chat_name, reply)
                 if action_result.success:
                     sent_replies.append(reply)
@@ -882,15 +1288,100 @@ class WeChatBot:
                 if i < len(replies) - 1:
                     time.sleep(1.5)
 
+            if (
+                sticker_allowed
+                and not voiced
+                and not sticker_replaced
+                and sent_replies
+                and not send_failed
+                and not send_skipped
+                and sticker_decision is not None
+                and sticker_decision.send_sticker
+                and sticker_decision.mode == "append"
+                and not sticker_config.dry_run
+                and sticker_decision.image_path is not None
+            ):
+                time.sleep(0.8)
+                img_result = self._send_image(chat_name, sticker_decision.image_path)
+                if img_result.success:
+                    sticker_sent = True
+                    tagged = f"[表情包: {sticker_decision.tag}]"
+                    sent_replies.append(tagged)
+                    self.logger.log_send(tick_id, success=True, text=tagged)
+                    self.debug_logger.log_action("send", action_input=tagged, success=True)
+                    chat_state = self.global_store.chats.get(chat_name)
+                    if chat_state is not None:
+                        chat_state.pending_self_messages.append(ChatMessage(
+                            text=tagged, sender="自己", sender_type=SenderType.SELF,
+                            chat_name=chat_name, replied=True, reply_text=tagged,
+                            reply_time=time.time(), message_type="text",
+                        ))
+                else:
+                    self.logger.warning("[StickerReply] 追加表情包发送失败: %s", img_result.error)
+
             if self.voice_policy is not None and is_group and sent_replies:
                 self.voice_policy.record_sent(chat_name, voiced)
+            if sticker_allowed and sent_replies:
+                sticker_policy.record_sent(
+                    chat_name,
+                    image_path=sticker_decision.image_path if (sticker_sent and sticker_decision) else None,
+                    sent=sticker_sent,
+                    now=datetime.now(),
+                )
             if sent_replies and getattr(self.generator, "last_go_online", False):
                 self._start_online_silence(chat_name, to_reply)
+            if sent_replies and getattr(self, "relationship_engine", None) is not None:
+                try:
+                    chatroom_id = next(
+                        (getattr(m, "chatroom_id", None) for m in to_reply if getattr(m, "chatroom_id", None)),
+                        None,
+                    )
+                    reply_targets = getattr(self.generator, "last_reply_targets", None)
+                    negative_handled = self.relationship_engine.record_replies(
+                        chat_name,
+                        to_reply,
+                        sent_replies,
+                        chatroom_id=chatroom_id,
+                        reply_targets=reply_targets,
+                    )
+                    rel_eval = getattr(self, "relationship_evaluator", None)
+                    rel_eval_allowed = rel_eval is not None and (
+                        not is_group
+                        or self._group_feature_enabled(
+                            chat_name, "relationship_evaluator", self._relationship_evaluator_global_enabled()
+                        )
+                    )
+                    if rel_eval_allowed:
+                        rel_eval.enqueue_replies(
+                            chat_name,
+                            to_reply,
+                            sent_replies,
+                            chatroom_id=chatroom_id,
+                            reply_targets=reply_targets,
+                            skip_user_keys=negative_handled,
+                        )
+                    mood_engine = getattr(self, "mood_engine", None)
+                    if mood_engine is not None:
+                        from src.reply.relationship_store import make_chat_key, make_user_key
+                        m_ckey = make_chat_key(chat_name, chatroom_id)
+                        mood_engine.record_bot_reply(m_ckey)
+                        for (neg_ckey, neg_ukey), neg_event in negative_handled.items():
+                            mood_engine.apply_event(
+                                neg_ckey, neg_event, user_key=neg_ukey, summary="越界要求触发拒绝"
+                            )
+                        if voiced and decision is not None and decision.mood:
+                            m_ukey = (
+                                make_user_key(voice_target_msg.sender, getattr(voice_target_msg, "sender_wxid", None))
+                                if voice_target_msg else None
+                            )
+                            mood_engine.apply_voice_mood(m_ckey, decision.mood, user_key=m_ukey)
+                except Exception as e:
+                    self.logger.warning("[Relationship] 记录互动失败: %s", e)
 
             self._update_tick_send_result(
                 tick_id,
                 sent_replies,
-                success=not send_failed and not send_skipped and len(sent_replies) == len(replies),
+                success=not send_failed and not send_skipped and len(sent_replies) >= len(replies),
             )
 
             # 首条真实发送失败时保留未处理以便重试；若已有部分发送成功，则整批结束，
@@ -899,6 +1390,10 @@ class WeChatBot:
             # 注意：这里标记的是本轮所有 unreplied（不只是 to_reply），
             # 因为 bot 已经看过并决策过，不需要反复处理。
             if not send_failed or sent_replies:
+                if sent_replies and not send_skipped:
+                    self._record_send_outcome(
+                        chat_name, succeeded=True, send_failed=False, unreplied=unreplied
+                    )
                 delivered_text = " | ".join(sent_replies)
                 to_reply_set = set(id(m) for m in to_reply)
                 for msg in unreplied:
@@ -910,7 +1405,9 @@ class WeChatBot:
                 if send_skipped:
                     self.logger.info("[Bot] 静默跳过已 mark_replied，下轮不再重试 %s", chat_name)
             else:
-                self.logger.info("[Bot] 发送失败，未 mark_replied，下轮仍会重试 %s", chat_name)
+                self._record_send_outcome(
+                    chat_name, succeeded=False, send_failed=True, unreplied=unreplied
+                )
 
             # Judge 评分已由 generator._submit_to_judge 异步处理（唯一路径）
 
@@ -991,30 +1488,43 @@ class WeChatBot:
         """自动运行主循环"""
         self.running = True
         self._interval = interval
-        while self.running:
-            if self._check_sleep(datetime.now()):
-                time.sleep(SLEEP_CHECK_SECONDS)
-                continue
-            tick_started = time.monotonic()
-            try:
-                pusher = getattr(self, "scheduled_pusher", None)
-                if pusher is not None:
-                    pusher.run_due()
-            except Exception as e:
-                self.logger.error(f"定时推送异常: {e}", exc_info=True)
-            try:
-                self.tick()
-            except Exception as e:
-                self.logger.error(f"Tick #{self._tick_id} 未捕获异常: {e}", exc_info=True)
-            # 每 60 个 tick（约 15 分钟，按 15s 间隔）输出一次 DeepSeek token 统计
-            if self._tick_id > 0 and self._tick_id % 60 == 0:
-                from src.utils.qwen_client import QwenClient
-                QwenClient.log_token_stats(self.logger.runtime_logger)
-            time.sleep(max(0.0, interval - (time.monotonic() - tick_started)))
+        try:
+            while self.running:
+                if self._check_sleep(datetime.now()):
+                    time.sleep(SLEEP_CHECK_SECONDS)
+                    continue
+                tick_started = time.monotonic()
+                try:
+                    pusher = getattr(self, "scheduled_pusher", None)
+                    if pusher is not None:
+                        pusher.run_due()
+                except Exception as e:
+                    self.logger.error(f"定时推送异常: {e}", exc_info=True)
+                try:
+                    self.tick()
+                except Exception as e:
+                    self.logger.error(f"Tick #{self._tick_id} 未捕获异常: {e}", exc_info=True)
+                # 每 60 个 tick（约 15 分钟，按 15s 间隔）输出一次 DeepSeek token 统计
+                if self._tick_id > 0 and self._tick_id % 60 == 0:
+                    from src.utils.qwen_client import QwenClient
+                    QwenClient.log_token_stats(self.logger.runtime_logger)
+                time.sleep(max(0.0, interval - (time.monotonic() - tick_started)))
+        finally:
+            rel_eval = getattr(self, "relationship_evaluator", None)
+            if rel_eval is not None:
+                rel_eval.stop(flush=False)
+            rel_engine = getattr(self, "relationship_engine", None)
+            if rel_engine is not None:
+                rel_engine.store.close()
+            mood_engine = getattr(self, "mood_engine", None)
+            if mood_engine is not None:
+                mood_engine.store.close()
 
     def _check_sleep(self, now: datetime) -> bool:
         """返回当前是否休眠；进入/醒来时记日志，醒来时开始「积压消息不回复」。"""
-        asleep = in_sleep_window(getattr(self, "sleep_window", None), now)
+        asleep = not getattr(self, "ignore_sleep_hours", False) and in_sleep_window(
+            getattr(self, "sleep_window", None), now,
+        )
         was_asleep = getattr(self, "_asleep", False)
         if asleep and not was_asleep:
             self.logger.info("💤 进入休眠，停止轮询和定时推送")
@@ -1152,6 +1662,9 @@ class WeChatBot:
             return ""
 
         current_chat = _normalize_chat_name(result.chat_name)
+        study_quiz = getattr(self, "study_quiz_flow", None)
+        if study_quiz is not None and study_quiz.pending_for(current_chat):
+            return ""
         target_name = ""
         target_unread: int | str = 0
 

@@ -28,6 +28,72 @@ class TestWeChatBot:
         bot.debug_logger = Mock(current=None)
         return bot
 
+    def test_direct_reply_off_skips_keyword_flow_and_model(self, bot, monkeypatch):
+        from src.bot.fixed_flow import FixedFlow
+
+        monkeypatch.setenv("BOT_AT_KEYWORD", "囡囡")
+        bot.generator.enable_direct_group_reply = False
+        bot.fixed_flow = FixedFlow(("符文",))
+        msg = ChatMessage(text="@囡囡 符文", sender="甲", sender_type=SenderType.OTHER, chat_name="测试群")
+        bot.perception.perceive.return_value = PerceptionResult(
+            chat_name="测试群", messages=[msg], chat_list_items=[], screenshot_path="", is_group=True,
+        )
+        bot.global_store.merge_tick.return_value = (Mock(messages=[msg]), [msg])
+        bot.sender = Mock(silent_mode=False)
+        bot._handle_fixed_flow = Mock()
+        bot.generator.generate = Mock()
+
+        bot.tick()
+
+        bot._handle_fixed_flow.assert_not_called()
+        bot.generator.generate.assert_not_called()
+        bot.sender.send.assert_not_called()
+        bot.global_store.mark_replied.assert_called_once_with("测试群", msg, "")
+
+    def test_guild_excel_delivers_when_group_has_no_unread(self, bot):
+        bot.guild_excel_flow = Mock()
+        bot.perception.perceive.return_value = PerceptionResult(
+            chat_name="测试群", messages=[], chat_list_items=[], screenshot_path="", is_group=True,
+        )
+        bot.global_store.merge_tick.return_value = (Mock(), [])
+        bot.sender = Mock(silent_mode=False)
+
+        bot.tick()
+
+        bot.guild_excel_flow.poll.assert_called_once_with("测试群")
+
+    def test_study_quiz_uses_group_command_and_delivers_on_empty_tick(self, bot, monkeypatch, tmp_path):
+        from src.bot.group_config import GroupConfig
+        from src.bot.study_quiz import StudyQuizFlow
+        from src.study_quiz import QuizResult
+
+        monkeypatch.setenv("ENABLE_STUDY_QUIZ", "1")
+        config = tmp_path / "study-groups.json"
+        config.write_text('{"groups":{"测试群":{"study_quiz":true}}}')
+        bot.group_config = GroupConfig(config)
+        bot.sender = Mock(silent_mode=False)
+        bot.sender.send_file.return_value = ActionResult(success=True)
+        bot.generator.generate = Mock()
+        bank = Mock()
+        bank.generate.return_value = QuizResult((b"png fixture",))
+        bot.study_quiz_flow = StudyQuizFlow(bank, bot._send_text, bot._send_image)
+        group_id = "study@chatroom"
+        msg = ChatMessage(text="出题：数学-1x1", sender="甲", sender_type=SenderType.OTHER, chat_name="测试群")
+        bot.perception.perceive.side_effect = [
+            PerceptionResult("测试群", [msg], [], "", is_group=True, chatroom_id=group_id),
+            PerceptionResult("测试群", [], [], "", is_group=True, chatroom_id=group_id),
+        ]
+        bot.global_store.merge_tick.side_effect = [(Mock(messages=[msg]), [msg]), (Mock(messages=[]), [])]
+
+        bot.tick()
+        bot.study_quiz_flow._job.result(timeout=2)
+        bot.tick()
+
+        bot.global_store.mark_replied.assert_called_once_with("测试群", msg, "")
+        bot.generator.generate.assert_not_called()
+        bot.sender.send_file.assert_called_once()
+        assert bot.sender.send_file.call_args.kwargs["chat_name"] == "测试群"
+
     def test_tick_no_new_messages(self, bot, tmp_path):
         """没有新消息时不发送回复"""
         mock_result = PerceptionResult(
@@ -477,6 +543,42 @@ class TestVoiceReply:
         self._tick(bot, tmp_path)
         bot._voice_sender.send.assert_not_called()
         bot.sender.send.assert_called_once_with("@A 哼，算你有眼光", chat_name="测试群")
+
+    def test_sticker_replace_silent_skip_does_not_fallback_to_text(self, bot, tmp_path):
+        """静默模式下 replace 发图返回 skipped=True：不回退发文字，避免误报发图失败。"""
+        from src.reply.sticker_policy import StickerDecision, StickerReplyConfig
+
+        bot.voice_policy = None
+        bot.image_describer = None
+        bot.generator.last_reply_targets = []
+        bot.sticker_reply_config = StickerReplyConfig(
+            dry_run=False,
+            stickers_dir=tmp_path,
+            append_probability=1.0,
+            replace_probability=1.0,
+            cooldown_replies=0,
+            cooldown_minutes=0,
+            recent_no_repeat=5,
+            replace_max_chars=8,
+        )
+        bot.sticker_policy = Mock()
+        bot.sticker_policy.decide.return_value = StickerDecision(
+            send_sticker=True,
+            mode="replace",
+            image_path=tmp_path / "a.png",
+            tag="谢谢",
+            reason="命中发送",
+        )
+        bot.sender.send_file.return_value = ActionResult(
+            success=False,
+            sent_text="[文件] a.png",
+            error="静默模式跳过发送文件",
+            skipped=True,
+        )
+        self._tick(bot, tmp_path)
+        bot.sender.send_file.assert_called_once()
+        bot.sender.send.assert_not_called()
+        bot.sticker_policy.record_sent.assert_not_called()
 
 
 def test_disabled_config_no_prompt(monkeypatch, tmp_path):
