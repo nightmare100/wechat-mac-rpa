@@ -1,8 +1,12 @@
 """EnforceCli 账号登录服务与 MenuFlow 集成测试（全部 mock 子进程，不发真实短信）。"""
 import json
+from datetime import datetime
 from pathlib import Path
 
+from openpyxl import load_workbook
+
 from src.bot.enforce_account import EnforceCliClient, EnforceCliResult, register_account_handlers
+from src.bot.group_config import GroupConfig
 from src.bot.menu_flow import MenuConfig, MenuFlow, MenuHandlerRegistry
 from src.models.base import ActionResult, ChatMessage, SenderType
 
@@ -110,6 +114,9 @@ class FakeCli:
 
     def login_phone(self, phone: str, captcha: str) -> EnforceCliResult:
         return self.run(["login-phone", "--phone", phone, "--captcha", captcha, "--http"])
+
+    def guild_report(self, account: str) -> EnforceCliResult:
+        return self.run(["guild-report", "--account", account, "--http"])
 
 
 def make_flow(tmp_path: Path, cli: FakeCli):
@@ -277,3 +284,266 @@ def test_enforce_cli_client_parses_json_and_handles_missing_dll(tmp_path):
     assert out.returncode == 0
     assert out.payload == {"ok": True, "mode": "http"}
     assert recorded["cmd"] == ["dotnet", str(fake_dll), "send-sms", "--phone", "13800138000", "--http"]
+
+
+def test_enforce_cli_client_requires_env_var_and_reads_from_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("ENFORCE_CLI_DLL", raising=False)
+    monkeypatch.delenv("DOTNET_BIN", raising=False)
+
+    unconfigured = EnforceCliClient()
+    res = unconfigured.status("13800138000")
+    assert res.returncode == -1
+    assert "ENFORCE_CLI_DLL" in res.payload["error"]
+
+    fake_dll = tmp_path / "EnforceCli.dll"
+    fake_dll.write_bytes(b"")
+    monkeypatch.setenv("ENFORCE_CLI_DLL", str(fake_dll))
+    monkeypatch.setenv("DOTNET_BIN", "/custom/dotnet")
+    recorded = {}
+
+    class Completed:
+        returncode = 0
+        stdout = '{"found": true, "loggedIn": true, "requiresPhoneVerification": false}'
+        stderr = ""
+
+    def fake_runner(cmd, **kwargs):
+        recorded["cmd"] = cmd
+        return Completed()
+
+    client = EnforceCliClient(runner=fake_runner)
+    out = client.status("13800138000")
+    assert out.returncode == 0
+    assert recorded["cmd"] == ["/custom/dotnet", str(fake_dll), "status", "--phone", "13800138000"]
+
+
+def test_menu_config_example_loads_and_matches_game_service():
+    example_path = Path(__file__).resolve().parents[2] / "data" / "menu_config.json.example"
+    assert example_path.exists()
+    cfg = MenuConfig(example_path).snapshot()
+    assert cfg is not None
+    assert cfg.triggers.get("游戏服务") == "game_service_menu"
+    assert "game_service_menu" in cfg.nodes
+    assert "business_menu" in cfg.nodes
+    assert "cmd_guild_report" in cfg.nodes
+    assert cfg.nodes["cmd_account_login_token"]["on_return"]["logged_in"] == "business_menu"
+
+
+def _make_example_flow(cli: FakeCli, tmp_path: Path, *, group_config=None, now_dt: datetime | None = None):
+    example_path = Path(__file__).resolve().parents[2] / "data" / "menu_config.json.example"
+    reg = MenuHandlerRegistry()
+    register_account_handlers(
+        reg,
+        client=cli,
+        outbox=tmp_path / "guild_excel" / "outbox",
+        group_config=group_config,
+        now_fn=(lambda: now_dt) if now_dt is not None else None,
+    )
+    sent: list[str] = []
+    sent_files: list[tuple[str, Path]] = []
+    flow = MenuFlow(
+        config=MenuConfig(example_path),
+        registry=reg,
+        send_text=lambda c, t: (sent.append(t), ActionResult(success=True))[1],
+        send_image=lambda c, p: ActionResult(success=True),
+        send_file=lambda c, p: (sent_files.append((c, Path(p))), ActionResult(success=True))[1],
+        mark_replied=lambda c, m, r: None,
+    )
+    return flow, sent, sent_files
+
+
+def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(tmp_path):
+    cli = FakeCli([
+        EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
+        EnforceCliResult(
+            0,
+            {"ok": True, "account": {"NickName": "星火弓手", "Uid": "u_9", "AccessToken": "SECRET_TOK"}},
+            "",
+            "",
+        ),
+        EnforceCliResult(
+            0,
+            {
+                "ok": True,
+                "guildId": 50001,
+                "guildName": "星火骑士团",
+                "memberCount": 3,
+                "bossRankTotalCount": 2,
+                "selfBossRank": 1,
+                "members": [
+                    {"userId": 20001, "nickName": "星火弓手", "battlePower": 27160000},
+                    {"userId": 20002, "nickName": "夜风", "battlePower": 18500000},
+                    {"userId": 20003, "nickName": "摸鱼侠", "battlePower": 9200000},
+                ],
+                "bossScores": [
+                    {"rank": 1, "userId": 20001, "nickName": "星火弓手", "score": 2500000000000, "battlePower": 27160000},
+                    {"rank": 2, "userId": 20002, "nickName": "夜风", "score": 861390000000, "battlePower": 18500000},
+                ],
+            },
+            "",
+            "",
+        ),
+    ])
+    flow, sent, sent_files = _make_example_flow(cli, tmp_path, now_dt=datetime(2026, 12, 2, 23, 15))
+
+    assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
+    assert flow.handle("测试群", [make_msg(2, "1")]) is True
+    assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
+
+    # 登录成功回复（含昵称、不含 Token）之后紧跟业务菜单
+    assert "星火弓手" in sent[-2]
+    assert "登录成功" in sent[-2]
+    assert "SECRET_TOK" not in sent[-2]
+    assert "业务菜单" in sent[-1]
+    assert "工会魔物信息获取" in sent[-1]
+    assert "刷图(指定关卡)" in sent[-1]
+    assert "结束会话" in sent[-1]
+    assert flow._active_session is not None
+
+    # 选择 1：调用 guild-report 写入 12-02.xlsx 并回发
+    assert flow.handle("测试群", [make_msg(4, "1")]) is True
+    assert cli.calls[-1] == ["guild-report", "--account", "13800138000", "--http"]
+    assert "12-02.xlsx" in sent[-1]
+    assert "星火骑士团" in sent[-1]
+    assert flow._active_session is None
+
+    assert len(sent_files) == 1
+    chat_target, excel_path = sent_files[0]
+    assert chat_target == "测试群"
+    assert excel_path.name == "12-02.xlsx"
+    book = load_workbook(excel_path)
+    try:
+        assert book.sheetnames == ["星火骑士团"]
+        rows = list(book["星火骑士团"].iter_rows(values_only=True))
+        assert rows == [
+            ("名称", "战力", "魔物得分"),
+            ("星火弓手", "27.16m", "2.50t"),
+            ("夜风", "18.50m", "861.39b"),
+            ("摸鱼侠", "9.20m", None),
+        ]
+    finally:
+        book.close()
+
+
+def test_guild_report_merges_multiple_guilds_into_same_day_workbook_with_min_sheets(tmp_path):
+    gcfg_path = tmp_path / "group_config.json"
+    gcfg_path.write_text(
+        json.dumps(
+            {
+                "groups": {
+                    "管理群": {
+                        "guild_excel_min_sheets": 2,
+                        "guild_excel_target_chat": "公会大群",
+                        "guild_excel_target_message": "今日战报来啦",
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    gcfg = GroupConfig(gcfg_path)
+    cli = FakeCli([
+        # 第一轮：一队
+        EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
+        EnforceCliResult(0, {"ok": True, "account": {"NickName": "队长A", "Uid": "u_1"}}, "", ""),
+        EnforceCliResult(
+            0,
+            {
+                "ok": True,
+                "guildName": "一队",
+                "members": [{"userId": 1, "nickName": "队长A", "battlePower": 50000000}],
+                "bossScores": [{"userId": 1, "nickName": "队长A", "score": 1200000000}],
+            },
+            "",
+            "",
+        ),
+        # 第二轮：二队
+        EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
+        EnforceCliResult(0, {"ok": True, "account": {"NickName": "队长B", "Uid": "u_2"}}, "", ""),
+        EnforceCliResult(
+            0,
+            {
+                "ok": True,
+                "guildName": "二队",
+                "members": [{"userId": 2, "nickName": "队长B", "battlePower": 30000000}],
+                "bossScores": [{"userId": 2, "nickName": "队长B", "score": 500000000}],
+            },
+            "",
+            "",
+        ),
+    ])
+    flow, sent, sent_files = _make_example_flow(
+        cli, tmp_path, group_config=gcfg, now_dt=datetime(2026, 12, 2, 23, 20)
+    )
+
+    for base_id, phone in ((1, "13800138001"), (10, "13800138002")):
+        assert flow.handle("管理群", [make_msg(base_id, "游戏服务")]) is True
+        assert flow.handle("管理群", [make_msg(base_id + 1, "1")]) is True
+        assert flow.handle("管理群", [make_msg(base_id + 2, phone)]) is True
+        assert flow.handle("管理群", [make_msg(base_id + 3, "1")]) is True
+
+    # 第一轮未达 min_sheets=2 不外发，第二轮凑齐后发往「公会大群」
+    assert any("当前进度 1/2" in msg for msg in sent)
+    assert "今日战报来啦" in sent
+    assert "公会大群" in sent[-1]
+    assert len(sent_files) == 1
+    target_chat, excel_path = sent_files[0]
+    assert target_chat == "公会大群"
+    book = load_workbook(excel_path)
+    try:
+        assert book.sheetnames == ["一队", "二队"]
+    finally:
+        book.close()
+
+
+def test_business_menu_option_2_and_3_end_session(tmp_path):
+    for choice in ("2", "3"):
+        cli = FakeCli([
+            EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
+            EnforceCliResult(0, {"ok": True, "account": {"NickName": "阿弓", "Uid": "u_1"}}, "", ""),
+        ])
+        flow, sent, sent_files = _make_example_flow(cli, tmp_path)
+        assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
+        assert flow.handle("测试群", [make_msg(2, "1")]) is True
+        assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
+        assert flow._active_session is not None
+
+        assert flow.handle("测试群", [make_msg(4, choice)]) is True
+        assert "结束" in sent[-1]
+        assert not sent_files
+        assert flow._active_session is None
+
+
+def test_guild_report_error_and_empty_responses_give_clear_error_reply(tmp_path):
+    cases = [
+        (
+            EnforceCliResult(1, {"ok": False, "code": 455, "error": "GuildNotJoined"}, "", ""),
+            "尚未加入公会",
+        ),
+        (
+            EnforceCliResult(2, {"ok": False, "requiresPhoneReauth": True}, "", ""),
+            "凭证已失效",
+        ),
+        (
+            EnforceCliResult(0, {"ok": True, "guildName": "", "members": [], "bossScores": []}, "", ""),
+            "未获取到工会魔物信息",
+        ),
+        (
+            EnforceCliResult(-1, {"ok": False, "error": "账号服务请求超时"}, "", ""),
+            "账号服务请求超时",
+        ),
+    ]
+    for idx, (cli_res, expected_substr) in enumerate(cases):
+        cli = FakeCli([
+            EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
+            EnforceCliResult(0, {"ok": True, "account": {"NickName": "阿弓", "Uid": "u_1"}}, "", ""),
+            cli_res,
+        ])
+        flow, sent, sent_files = _make_example_flow(cli, tmp_path / f"case_{idx}")
+        assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
+        assert flow.handle("测试群", [make_msg(2, "1")]) is True
+        assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
+        assert flow.handle("测试群", [make_msg(4, "1")]) is True
+        assert expected_substr in sent[-1]
+        assert not sent_files
+        assert flow._active_session is None

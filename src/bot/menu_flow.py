@@ -75,6 +75,7 @@ class MenuContext:
     state: dict[str, Any]
     send_text: Callable[[str, str], ActionResult]
     send_image: Callable[[str, Path | str], ActionResult]
+    send_file: Callable[[str, Path | str], ActionResult] | None = None
 
 
 def _normalize_result(raw: Any) -> CommandResult:
@@ -261,11 +262,13 @@ class MenuFlow:
         send_image: Callable[[str, Path | str], ActionResult],
         mark_replied: Callable[[str, ChatMessage, str], None],
         clock: Callable[[], float] = monotonic,
+        send_file: Callable[[str, Path | str], ActionResult] | None = None,
     ) -> None:
         self.config = config
         self.registry = registry
         self.send_text = send_text
         self.send_image = send_image
+        self.send_file = send_file or send_image
         self.mark_replied = mark_replied
         self._clock = clock
         self._active_session: _Session | None = None
@@ -458,6 +461,7 @@ class MenuFlow:
                     state=session.state,
                     send_text=self.send_text,
                     send_image=self.send_image,
+                    send_file=self.send_file,
                 )
                 try:
                     result = _normalize_result(handler(ctx))

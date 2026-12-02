@@ -13,6 +13,7 @@ import subprocess
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -742,6 +743,170 @@ def merge_group_workbooks(
     return summary
 
 
+def _sanitize_sheet_name(raw_name: str, fallback: str = "公会魔物") -> str:
+    cleaned = re.sub(r"[\\/*?:\[\]\x00-\x1f]+", "", (raw_name or "").strip()).strip("'").strip()
+    if len(cleaned) > 31:
+        cleaned = cleaned[:31].rstrip("'").strip()
+    if cleaned:
+        return cleaned
+    fb = re.sub(r"[\\/*?:\[\]\x00-\x1f]+", "", (fallback or "公会魔物").strip()).strip("'").strip()
+    return fb[:31] or "公会魔物"
+
+
+def _parse_report_number(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) and num >= 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+    except ValueError:
+        return None
+    return num if math.isfinite(num) and num >= 0 else None
+
+
+def _extract_guild_report_rows(payload: dict) -> list[tuple[str, float | None, float | None]]:
+    """将 EnforceCli guild-report 返回的 members 与 bossScores 合并为 (name, power, score) 列表。"""
+    members_raw = payload.get("members")
+    boss_raw = payload.get("bossScores")
+    members_list = members_raw if isinstance(members_raw, list) else []
+    boss_list = boss_raw if isinstance(boss_raw, list) else []
+
+    score_by_uid: dict[str, float] = {}
+    score_by_name: dict[str, float] = {}
+    for item in boss_list:
+        if not isinstance(item, dict):
+            continue
+        score = _parse_report_number(item.get("score"))
+        if score is None:
+            continue
+        uid = str(item.get("userId") or item.get("UserId") or "").strip()
+        nick = str(item.get("nickName") or item.get("NickName") or "").strip()
+        if uid:
+            score_by_uid[uid] = score
+        if nick:
+            score_by_name[nick] = score
+
+    rows: list[tuple[str, float | None, float | None]] = []
+    seen_uids: set[str] = set()
+    seen_names: set[str] = set()
+
+    if members_list:
+        for item in members_list:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("userId") or item.get("UserId") or "").strip()
+            nick = str(item.get("nickName") or item.get("NickName") or uid).strip()
+            if not nick:
+                continue
+            if uid and uid in seen_uids:
+                continue
+            if not uid and nick in seen_names:
+                continue
+            if uid:
+                seen_uids.add(uid)
+            seen_names.add(nick)
+            power = _parse_report_number(item.get("battlePower") if "battlePower" in item else item.get("BattlePower"))
+            score = score_by_uid.get(uid) if uid and uid in score_by_uid else score_by_name.get(nick)
+            rows.append((nick, power, score))
+    else:
+        for item in boss_list:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("userId") or item.get("UserId") or "").strip()
+            nick = str(item.get("nickName") or item.get("NickName") or uid).strip()
+            if not nick:
+                continue
+            if uid and uid in seen_uids:
+                continue
+            if not uid and nick in seen_names:
+                continue
+            if uid:
+                seen_uids.add(uid)
+            seen_names.add(nick)
+            power = _parse_report_number(item.get("battlePower") if "battlePower" in item else item.get("BattlePower"))
+            score = _parse_report_number(item.get("score"))
+            rows.append((nick, power, score))
+
+    rows.sort(key=lambda row: (row[2] is None, -(row[2] or 0.0), -(row[1] or 0.0)))
+    return rows
+
+
+def write_guild_report_to_workbook(
+    payload: dict,
+    group_scope: str,
+    *,
+    filename: str | None = None,
+    sheet_name: str | None = None,
+    outbox: Path = _OUTBOX,
+    now: datetime | None = None,
+) -> tuple[Path, str, int, int, int]:
+    """将 EnforceCli guild-report 数据写入群隔离的 mm-dd.xlsx（同名公会工作表覆盖），返回发货快照与统计。"""
+    from openpyxl import Workbook, load_workbook
+
+    rows = _extract_guild_report_rows(payload)
+    if not rows:
+        raise GuildExcelError("未获取到工会魔物信息（返回数据为空）。")
+
+    target_filename = _validate_filename(filename or (now or datetime.now()).strftime("%m-%d.xlsx"))
+    guild_id = payload.get("guildId") or payload.get("GuildId")
+    raw_guild_name = sheet_name or str(payload.get("guildName") or payload.get("GuildName") or "").strip()
+    fallback_sheet = f"公会{guild_id}" if guild_id else "公会魔物"
+    actual_sheet = _sanitize_sheet_name(raw_guild_name, fallback=fallback_sheet)
+
+    outbox_dir = Path(outbox)
+    workbooks_dir = outbox_dir.parent / "workbooks"
+    group_key = hashlib.sha256((group_scope or "default").encode("utf-8")).hexdigest()
+    workbook_path = workbooks_dir / group_key / target_filename
+
+    with TemporaryDirectory(prefix="guild-report-excel-") as directory:
+        staged = Path(directory) / target_filename
+        if workbook_path.is_file():
+            shutil.copyfile(workbook_path, staged)
+            _drop_existing_sheet(staged, actual_sheet)
+
+        if staged.is_file():
+            book = load_workbook(staged)
+        else:
+            book = Workbook()
+            book.remove(book.active)
+        try:
+            sheet = book.create_sheet(actual_sheet)
+            sheet.column_dimensions["A"].width = 28
+            sheet.column_dimensions["B"].width = 18
+            sheet.column_dimensions["C"].width = 18
+            sheet.append(("名称", "战力", "魔物得分"))
+            for row_number, (name, power, score) in enumerate(rows, start=2):
+                sheet.append((name, _format_power(power), _format_score(score)))
+                sheet.cell(row_number, 1).data_type = "s"
+            book.save(staged)
+        finally:
+            book.close()
+
+        sheet_count, members_count, matched_count = _inspect_workbook_sheet(staged, actual_sheet)
+
+        outbox_dir.mkdir(parents=True, exist_ok=True)
+        delivery_dir = Path(mkdtemp(prefix="job-", dir=outbox_dir))
+        delivery_file = delivery_dir / target_filename
+        try:
+            shutil.copyfile(staged, delivery_file)
+            workbook_path.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=workbook_path.parent, prefix=".update-") as update_stage:
+                staged_wb = Path(update_stage) / target_filename
+                shutil.copyfile(staged, staged_wb)
+                os.replace(staged_wb, workbook_path)
+        except OSError:
+            delivery_file.unlink(missing_ok=True)
+            delivery_dir.rmdir()
+            raise
+
+    return delivery_file, actual_sheet, sheet_count, members_count, matched_count
+
+
 class GuildExcelFlow:
     """Append workbooks serially and deliver snapshots on the Bot's UI thread."""
 
@@ -937,7 +1102,11 @@ class GuildExcelFlow:
         dates = summary.get("dates") or []
         inputs = summary.get("inputs") or []
         sheets = summary.get("sheets") or {}
-        team_parts = [f"{t} {sheets[t]['members']}人" for t in ("一队", "二队", "三队") if t in sheets]
+        team_parts = [
+            f"{name} {info['members']}人"
+            for name, info in sheets.items()
+            if isinstance(info, dict) and "members" in info
+        ]
         date_text = "、".join(dates) if dates else "无日期"
         detail = f"已汇总 {len(inputs)} 份文件（{date_text}）：{'，'.join(team_parts)}。"
         merge_box.append((request.filename, detail))

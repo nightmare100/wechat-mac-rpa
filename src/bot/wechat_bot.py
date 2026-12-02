@@ -198,10 +198,11 @@ class WeChatBot:
 
         return MenuFlow(
             MenuConfig(),
-            build_default_registry(),
+            build_default_registry(group_config=cfg),
             self._send_text,
             self._send_image,
             self.global_store.mark_replied,
+            send_file=self._send_file_to_chat,
         )
 
     def _handle_menu_flow(self, chat_name, messages, tick_id):

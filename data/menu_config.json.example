@@ -1,0 +1,122 @@
+{
+  "settings": {
+    "session_ttl_seconds": 180,
+    "max_transitions": 8,
+    "exit_keywords": ["退出", "取消", "0"],
+    "back_keywords": ["返回", "上一级"],
+    "exit_reply": "已退出菜单。",
+    "busy_reply": "当前有正在进行的会话，请等待当前会话结束或回复「退出」后再试。"
+  },
+  "triggers": {
+    "游戏服务": "game_service_menu"
+  },
+  "nodes": {
+    "game_service_menu": {
+      "type": "menu",
+      "title": "【游戏服务】请回复序号或名称选择：",
+      "footer": "回复「退出」或「0」结束菜单。",
+      "items": [
+        {
+          "key": "1",
+          "aliases": ["账号登录", "登录"],
+          "label": "账号登录",
+          "next": "input_phone"
+        },
+        {
+          "key": "2",
+          "aliases": ["说明", "帮助"],
+          "label": "使用说明",
+          "next": "reply_help"
+        }
+      ]
+    },
+    "reply_help": {
+      "type": "reply",
+      "text": "【游戏服务说明】\n1. 发送「游戏服务」打开菜单，按提示回复序号或名称。\n2. 账号登录仅支持手机号验证码登录，暂不提供实名认证服务。\n3. 会话期间可随时回复「返回」或「退出」结束。"
+    },
+    "input_phone": {
+      "type": "input",
+      "prompt": "请输入要登录的 11 位手机号（回复「退出」可取消）：",
+      "field": "phone",
+      "pattern": "^1\\d{10}$",
+      "invalid_reply": "手机号格式不正确，请输入 11 位手机号，或回复「退出」取消。",
+      "next": "cmd_account_status"
+    },
+    "cmd_account_status": {
+      "type": "command",
+      "handler": "account.check_status",
+      "on_return": {
+        "has_token": "cmd_account_login_token",
+        "need_sms": "cmd_account_send_sms"
+      }
+    },
+    "cmd_account_login_token": {
+      "type": "command",
+      "handler": "account.login_token",
+      "on_return": {
+        "logged_in": "business_menu",
+        "need_sms": "cmd_account_send_sms"
+      }
+    },
+    "cmd_account_send_sms": {
+      "type": "command",
+      "handler": "account.send_sms",
+      "on_return": {
+        "sent": "input_captcha"
+      }
+    },
+    "input_captcha": {
+      "type": "input",
+      "prompt": "验证码已发送至 {phone}，请回复收到的短信验证码（回复「退出」可取消）：",
+      "field": "captcha",
+      "pattern": "^\\d{4,8}$",
+      "invalid_reply": "验证码格式不正确，请输入 4～8 位数字验证码，或回复「退出」取消。",
+      "next": "cmd_account_login_phone"
+    },
+    "cmd_account_login_phone": {
+      "type": "command",
+      "handler": "account.login_phone",
+      "on_return": {
+        "logged_in": "business_menu",
+        "captcha_invalid": "input_captcha"
+      }
+    },
+    "business_menu": {
+      "type": "menu",
+      "title": "【业务菜单】（当前账号：{display_name}）请回复序号或名称选择：",
+      "footer": "回复「退出」或「0」结束会话。",
+      "items": [
+        {
+          "key": "1",
+          "aliases": ["工会魔物信息获取", "公会魔物信息获取", "工会魔物", "公会魔物"],
+          "label": "工会魔物信息获取",
+          "next": "cmd_guild_report"
+        },
+        {
+          "key": "2",
+          "aliases": ["刷图", "刷图(指定关卡)", "刷图（指定关卡）"],
+          "label": "刷图(指定关卡)",
+          "next": "reply_farm_stage_end"
+        },
+        {
+          "key": "3",
+          "aliases": ["结束会话", "结束"],
+          "label": "结束会话",
+          "next": "reply_end_session"
+        }
+      ]
+    },
+    "cmd_guild_report": {
+      "type": "command",
+      "handler": "game.guild_report"
+    },
+    "reply_farm_stage_end": {
+      "type": "reply",
+      "text": "刷图(指定关卡)功能暂未开放，已结束本次会话。"
+    },
+    "reply_end_session": {
+      "type": "reply",
+      "text": "已结束本次会话。"
+    }
+  }
+}

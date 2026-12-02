@@ -4,7 +4,7 @@
 
 - 引擎实现：`src/bot/menu_flow.py`
 - 默认命令注册：`src/bot/menu_handlers.py`、`src/bot/enforce_account.py`
-- 默认配置文件：`wechat-mac-rpa/data/menu_config.json`（支持按文件 `mtime_ns` 自动热加载，无需重启 Bot；JSON 语法错误时保留上次有效配置）
+- 默认配置文件：`wechat-mac-rpa/data/menu_config.json`（参考模板 `wechat-mac-rpa/data/menu_config.json.example` 复制创建；支持按文件 `mtime_ns` 自动热加载，无需重启 Bot；JSON 语法错误时保留上次有效配置）
 
 ---
 
@@ -14,7 +14,7 @@
 | --- | --- | --- | --- |
 | `.env` | `ENABLE_MENU_FLOW` | `0` | 全局总开关，`1/true/yes/on` 开启 |
 | `.env` | `MENU_CONFIG_PATH` | `data/menu_config.json` | 自定义菜单 JSON 路径（相对路径基于 `wechat-mac-rpa/`） |
-| `.env` | `ENFORCE_CLI_DLL` | `/Users/li-j/project/agent-ai/reaArch2/client/src/EnforceCli/bin/Debug/net9.0/EnforceCli.dll` | `EnforceCli.dll` 路径（账号登录命令使用） |
+| `.env` | `ENFORCE_CLI_DLL` | 无（必填） | `EnforceCli.dll` 绝对路径（账号登录等游戏服务命令使用，未配置时返回错误提示） |
 | `.env` | `DOTNET_BIN` | `dotnet` | `.NET` 可执行文件名或绝对路径 |
 | `data/group_config.json` | `groups.<群名>.menu_flow` | 继承 `ENABLE_MENU_FLOW` | 按群单独开启或关闭菜单功能 |
 
@@ -136,9 +136,10 @@
 | `handler` 名称 | 读取的 `state` | 调用的 `EnforceCli` 命令 | 可能的 `outcome` 返回值 | 写入 `state` / 行为说明 |
 | --- | --- | --- | --- | --- |
 | `account.check_status` | `phone` | `status --phone <phone>` | `has_token`：本地已有缓存 Token<br>`need_sms`：无缓存或需手机验证<br>`error`：CLI 缺失或执行异常 | 纯本地只读检查；`error` 时附带错误提示 |
-| `account.login_token` | `phone` | `login-token --account <phone> --http` | `logged_in`：本地凭证续登成功<br>`need_sms`：Token 已过期/失效（CLI 已自动清空本地 Token）<br>`error`：其他续登失败 | `logged_in` 时写入 `uid`、`nick_name` 并回复成功文案 |
+| `account.login_token` | `phone` | `login-token --account <phone> --http` | `logged_in`：本地凭证续登成功<br>`need_sms`：Token 已过期/失效（CLI 已自动清空本地 Token）<br>`error`：其他续登失败 | `logged_in` 时写入 `uid`、`nick_name`、`display_name` 并回复含昵称的成功文案，可跳转至业务菜单 |
 | `account.send_sms` | `phone` | `send-sms --phone <phone> --http` | `sent`：短信发送成功<br>`rate_limited`：错误码 `20021` 次数超限<br>`error`：其他发送失败 | `rate_limited` / `error` 时附带提示文案 |
-| `account.login_phone` | `phone`、`captcha` | `login-phone --phone <phone> --captcha <captcha> --http` | `logged_in`：登录成功且已实名<br>`need_realname`：返回 `requiresRealName: true`（不提供实名服务，直接告知并结束）<br>`captcha_invalid`：错误码 `20022` 验证码无效/过期<br>`rate_limited`：错误码 `20021` 次数超限<br>`error`：其他登录失败 | `logged_in` 时写入 `uid`、`nick_name` 并回复成功文案；`captcha_invalid` 可在 `on_return` 配回 `input_captcha` 重输 |
+| `account.login_phone` | `phone`、`captcha` | `login-phone --phone <phone> --captcha <captcha> --http` | `logged_in`：登录成功且已实名<br>`need_realname`：返回 `requiresRealName: true`（不提供实名服务，直接告知并结束）<br>`captcha_invalid`：错误码 `20022` 验证码无效/过期<br>`rate_limited`：错误码 `20021` 次数超限<br>`error`：其他登录失败 | `logged_in` 时写入 `uid`、`nick_name`、`display_name` 并回复含昵称的成功文案；`captcha_invalid` 可在 `on_return` 配回 `input_captcha` 重输 |
+| `game.guild_report` | `phone` | `guild-report --account <phone> --http` | `ok`：成功写入 `mm-dd.xlsx`（工作表名为工会名）并按群 Excel 策略回发<br>`need_reauth`：退出码 `2` 或 `requiresPhoneReauth: true`<br>`empty`：返回数据为空<br>`error`：未加入公会（`code=455`）、接口失败或发文件失败 | 与 `GuildExcelFlow` 共享 `data/guild_excel/workbooks/` 目录；战力按 `m`、魔物得分按 `m/b/t` 格式化，同名工会表覆盖更新，支持 `guild_excel_min_sheets` / `guild_excel_target_chat` |
 
 ### 2. 内置示例命令（`src/bot/menu_handlers.py`）
 
@@ -150,7 +151,7 @@
 
 ---
 
-## 七、当前「游戏服务」账号登录流转图
+## 七、当前「游戏服务」账号登录与业务菜单流转图
 
 ```mermaid
 flowchart TD
@@ -160,16 +161,19 @@ flowchart TD
     P --> S["command: account.check_status"]
     S -->|has_token| LT["command: account.login_token (--http)"]
     S -->|need_sms| SMS["command: account.send_sms (--http)"]
-    LT -->|logged_in| END1["回复登录成功 -> 结束"]
+    LT -->|logged_in| BM["回复登录成功(含昵称) -> menu: business_menu"]
     LT -->|need_sms| SMS
     LT -->|error| END2["回复失败原因 -> 结束"]
     SMS -->|sent| C["input: input_captcha (state.captcha)"]
     SMS -->|rate_limited / error| END3["回复失败原因 -> 结束"]
     C --> LP["command: account.login_phone (--http)"]
-    LP -->|logged_in| END4["回复登录成功 -> 结束"]
+    LP -->|logged_in| BM
     LP -->|need_realname| END5["告知暂不提供实名服务 -> 结束"]
     LP -->|captcha_invalid| C
     LP -->|rate_limited / error| END6["回复失败原因 -> 结束"]
+    BM -->|"1 / 工会魔物信息获取"| GR["command: game.guild_report (--http) -> 结束"]
+    BM -->|"2 / 刷图(指定关卡)"| FEND["reply: reply_farm_stage_end -> 结束"]
+    BM -->|"3 / 结束会话"| EEND["reply: reply_end_session -> 结束"]
 ```
 
 ---

@@ -730,3 +730,98 @@ def test_target_message_parts_combines_without_immediate_repeat(tmp_path):
         assert flow._delivery_policy("旧配置群")[2] == "仅单句文案"
     finally:
         flow.executor.shutdown()
+
+
+def test_merge_supports_arbitrary_guild_name_sheets_from_guild_report(tmp_path):
+    from datetime import datetime
+    from openpyxl import load_workbook
+    from src.bot import guild_excel
+    from src.bot.guild_excel import GuildExcelFlow, write_guild_report_to_workbook
+    from src.models.base import ActionResult
+
+    if not (guild_excel._SKILL / "scripts" / "merge.py").is_file():
+        pytest.skip("local guild-monster-excel merge script is not installed")
+
+    outbox = tmp_path / "outbox"
+    chatroom_id = "abc@chatroom"
+
+    # 第一天 12-01：星火骑士团 + 深渊远征队
+    write_guild_report_to_workbook(
+        {
+            "guildName": "星火骑士团",
+            "members": [
+                {"userId": 1, "nickName": "星火弓手", "battlePower": 27000000},
+                {"userId": 2, "nickName": "夜风", "battlePower": 18000000},
+            ],
+            "bossScores": [
+                {"userId": 1, "nickName": "星火弓手", "score": 1500000000000},
+                {"userId": 2, "nickName": "夜风", "score": 500000000000},
+            ],
+        },
+        chatroom_id,
+        outbox=outbox,
+        now=datetime(2026, 12, 1, 22, 0),
+    )
+    write_guild_report_to_workbook(
+        {
+            "guildName": "深渊远征队",
+            "members": [{"userId": 3, "nickName": "暗影游侠", "battlePower": 35000000}],
+            "bossScores": [{"userId": 3, "nickName": "暗影游侠", "score": 2000000000000}],
+        },
+        chatroom_id,
+        outbox=outbox,
+        now=datetime(2026, 12, 1, 22, 5),
+    )
+
+    # 第二天 12-02：星火骑士团（夜风未出战，新增新人）
+    write_guild_report_to_workbook(
+        {
+            "guildName": "星火骑士团",
+            "members": [
+                {"userId": 1, "nickName": "星火弓手", "battlePower": 28000000},
+                {"userId": 4, "nickName": "新成员", "battlePower": 12000000},
+            ],
+            "bossScores": [
+                {"userId": 1, "nickName": "星火弓手", "score": 2000000000000},
+                {"userId": 4, "nickName": "新成员", "score": 300000000000},
+            ],
+        },
+        chatroom_id,
+        outbox=outbox,
+        now=datetime(2026, 12, 2, 22, 0),
+    )
+
+    send_text = Mock()
+    send_file = Mock(return_value=ActionResult(success=True))
+    flow = GuildExcelFlow(Mock(), send_text, send_file, outbox=outbox)
+    try:
+        cmd = message(text="请汇总12-01-12-02的工会魔物情报", message_type="text", chat_name="人格测试")
+        assert flow.handle("人格测试", cmd) == "收到，正在汇总本群的公会 Excel。"
+        flow.jobs[-1][1].result(timeout=10)
+        flow.poll("人格测试")
+
+        send_file.assert_called_once()
+        _, sent_path = send_file.call_args.args
+        assert sent_path.name == "公会魔物情报汇总_12-01_12-02.xlsx"
+
+        wb = load_workbook(sent_path, read_only=True)
+        try:
+            assert wb.sheetnames == ["星火骑士团", "深渊远征队", "人员变动"]
+            assert list(wb["星火骑士团"].values) == [
+                ("名称", "战力", "魔物得分(12-01)", "魔物得分(12-02)", "魔物总得分"),
+                ("星火弓手", "28.00m", "1.50t", "2.00t", "3.50t"),
+                ("夜风", "18.00m", "500.00b", None, "500.00b"),
+                ("新成员", "12.00m", None, "300.00b", "300.00b"),
+            ]
+            assert list(wb["深渊远征队"].values) == [
+                ("名称", "战力", "魔物得分(12-01)", "魔物得分(12-02)", "魔物总得分"),
+                ("暗影游侠", "35.00m", "2.00t", None, "2.00t"),
+            ]
+        finally:
+            wb.close()
+
+        summary_reply = send_text.call_args_list[-1].args[1]
+        assert "星火骑士团 3人" in summary_reply
+        assert "深渊远征队 1人" in summary_reply
+    finally:
+        flow.executor.shutdown()

@@ -31,11 +31,11 @@ def _demo_service_fallback(ctx: MenuContext) -> CommandResult:
     )
 
 
-def build_default_registry() -> MenuHandlerRegistry:
+def build_default_registry(*, group_config=None) -> MenuHandlerRegistry:
     """构建默认命令注册表；新增业务指令可在此注册。"""
     registry = MenuHandlerRegistry()
     registry.register("demo.check_service", _demo_check_service)
     registry.register("demo.service_ready", _demo_service_ready)
     registry.register("demo.service_fallback", _demo_service_fallback)
-    register_account_handlers(registry)
+    register_account_handlers(registry, group_config=group_config)
     return registry
