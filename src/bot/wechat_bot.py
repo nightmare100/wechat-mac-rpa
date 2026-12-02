@@ -116,6 +116,9 @@ class WeChatBot:
     def _treasure_map_global_enabled(self) -> bool:
         return os.environ.get("ENABLE_TREASURE_MAP", "0").strip().lower() in ("1", "true", "yes", "on")
 
+    def _menu_flow_global_enabled(self) -> bool:
+        return os.environ.get("ENABLE_MENU_FLOW", "0").strip().lower() in ("1", "true", "yes", "on")
+
     def _guild_excel_global_enabled(self) -> bool:
         return os.environ.get("ENABLE_GUILD_MONSTER_EXCEL", "0").strip() == "1"
 
@@ -182,6 +185,34 @@ class WeChatBot:
         handled = flow.handle(chat_name, messages)
         if handled:
             self.logger.info("[Treasure] chat=%s", chat_name)
+        return handled
+
+    def _build_menu_flow(self):
+        global_enabled = self._menu_flow_global_enabled()
+        cfg = getattr(self, "group_config", None)
+        enabled = cfg.any_group_enabled("menu_flow", global_enabled) if cfg is not None else global_enabled
+        if not enabled:
+            return None
+        from src.bot.menu_flow import MenuConfig, MenuFlow
+        from src.bot.menu_handlers import build_default_registry
+
+        return MenuFlow(
+            MenuConfig(),
+            build_default_registry(),
+            self._send_text,
+            self._send_image,
+            self.global_store.mark_replied,
+        )
+
+    def _handle_menu_flow(self, chat_name, messages, tick_id):
+        flow = getattr(self, "menu_flow", None)
+        if flow is None:
+            return False
+        if not self._group_feature_enabled(chat_name, "menu_flow", self._menu_flow_global_enabled()):
+            return False
+        handled = flow.handle(chat_name, messages)
+        if handled:
+            self.logger.info("[MenuFlow] chat=%s", chat_name)
         return handled
 
     @staticmethod
@@ -438,6 +469,7 @@ class WeChatBot:
         self.generator._system_prompt()  # persona 占位符（BOT_NAME 等）未配置时启动即报错
         self.sender = WeChatMessageSender(silent_mode=os.environ.get("WECHAT_SILENT_MODE") == "1")
         self.treasure_flow = self._build_treasure_flow()
+        self.menu_flow = self._build_menu_flow()
         self.study_quiz_flow = None
         if os.environ.get("ENABLE_STUDY_QUIZ", "0").strip() == "1":
             from src.bot.study_quiz import StudyQuizFlow
@@ -910,6 +942,10 @@ class WeChatBot:
 
             # 藏宝图指令优先于关键词；每个人在每个群里单独计接下来的 3 张图。
             if self._handle_treasure_flow(chat_name, to_reply, tick_id):
+                return
+
+            # 菜单式指令流：JSON 配置驱动，单会话互斥，未命中普通聊天自动放行。
+            if self._handle_menu_flow(chat_name, to_reply, tick_id):
                 return
 
             all_messages = getattr(state, "messages", [])
