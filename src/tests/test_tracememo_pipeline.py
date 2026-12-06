@@ -25,7 +25,7 @@ class API:
     def request(self, path, params=None):
         self.calls.append((path, params))
         if path == "/health":
-            return dict(ok=True, ready=True, skill={"version": "1.4.0"})
+            return dict(ok=True, ready=True, skill={"version": "1.4.1"})
         if path == "/chatroom":
             return {"chatrooms": self.groups}
         if self.fail:

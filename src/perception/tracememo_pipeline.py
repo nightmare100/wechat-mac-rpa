@@ -94,7 +94,7 @@ class TraceMemoPipeline:
         if not health.get("ok") or not health.get("ready"):
             raise TraceMemoError("TraceMemo 服务或数据库未就绪")
         version = health.get("skill", {}).get("version")
-        if version and version != "1.4.0":
+        if version and version != "1.4.1":
             raise TraceMemoError("TraceMemo API 契约版本已变化，请更新 Reader Skill 并核对接收适配器")
         groups = self.client.request("/chatroom").get("chatrooms")
         if not isinstance(groups, list):
