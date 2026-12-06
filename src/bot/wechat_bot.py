@@ -477,7 +477,10 @@ class WeChatBot:
             from src.study_quiz.bank import DEFAULT_ROOT, QuestionBank
 
             root = Path(os.environ.get("STUDY_QUIZ_PDF_DIR", "").strip() or DEFAULT_ROOT).expanduser()
-            self.study_quiz_flow = StudyQuizFlow(QuestionBank(root), self._send_text, self._send_image)
+            history_path = Path(__file__).resolve().parents[2] / "data" / "study_quiz_history.json"
+            self.study_quiz_flow = StudyQuizFlow(
+                QuestionBank(root, history_path=history_path), self._send_text, self._send_image
+            )
         self.guild_excel_flow = None
         if self.group_config.any_group_enabled("guild_excel", self._guild_excel_global_enabled()):
             if getattr(self.perception, "source_name", None) == "tracememo":
