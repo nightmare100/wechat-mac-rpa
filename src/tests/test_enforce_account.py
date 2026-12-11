@@ -1,7 +1,10 @@
 """EnforceCli 账号登录服务与 MenuFlow 集成测试（全部 mock 子进程，不发真实短信）。"""
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from threading import Barrier, Event
+from types import SimpleNamespace
 
 import pytest
 from openpyxl import load_workbook
@@ -189,7 +192,7 @@ def test_account_login_uses_cached_token_when_valid(tmp_path):
         "角色昵称：角色弓手", "等级：45", "公会：休闲养老院", "战力：1,280,000", "体力：0/50",
     ]
     # 会话已结束，允许开启新会话
-    assert flow._active_session is None
+    assert not flow._sessions
 
 
 def test_account_login_expired_token_falls_back_to_sms_and_succeeds(tmp_path):
@@ -231,7 +234,7 @@ def test_account_login_expired_token_falls_back_to_sms_and_succeeds(tmp_path):
         ["login-phone", "--phone", "13800138000", "--captcha", "654321", "--http"],
         ["game-login", "--account", "13800138000", "--http"],
     ]
-    assert flow._active_session is None
+    assert not flow._sessions
 
 
 def test_account_login_requires_realname_ends_session_without_service(tmp_path):
@@ -261,7 +264,7 @@ def test_account_login_requires_realname_ends_session_without_service(tmp_path):
     assert "暂不提供" in sent[-1]
     assert all(call[0] != "game-login" for call in cli.calls)
     # 会话必须已结束，可以开启新会话
-    assert flow._active_session is None
+    assert not flow._sessions
     assert flow.handle("测试群", [make_msg(5, "游戏服务")]) is True
 
 
@@ -284,11 +287,11 @@ def test_account_login_invalid_captcha_allows_retry(tmp_path):
     assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
     assert flow.handle("测试群", [make_msg(4, "000000")]) is True
     assert any("验证码无效或已过期" in t for t in sent[-2:])
-    assert flow._active_session is not None
+    assert flow._sessions
 
     assert flow.handle("测试群", [make_msg(5, "123456")]) is True
     assert "重输成功" in sent[-1]
-    assert flow._active_session is None
+    assert not flow._sessions
 
 
 def test_enforce_cli_client_parses_json_and_handles_missing_dll(tmp_path):
@@ -309,6 +312,13 @@ def test_enforce_cli_client_parses_json_and_handles_missing_dll(tmp_path):
     def fake_runner(cmd, **kwargs):
         recorded["cmd"] = cmd
         recorded["kwargs"] = kwargs
+        if cmd[2] == "status":
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "session": {"Account": {"PhoneNumber": "13800138000", "AccessToken": "mock_token"}},
+            }), stderr="")
+        if cmd[2] == "batch-combat":
+            isolated = Path(cmd[-1])
+            recorded["session"] = json.loads(isolated.read_text())
         return Completed()
 
     client = EnforceCliClient(dll_path=fake_dll, runner=fake_runner)
@@ -321,10 +331,72 @@ def test_enforce_cli_client_parses_json_and_handles_missing_dll(tmp_path):
     client.battle_chapters()
     assert recorded["cmd"] == ["dotnet", str(fake_dll), "battle-chapters"]
     client.batch_combat("13800138000", 69, None)
-    assert recorded["cmd"] == [
+    assert recorded["cmd"][:-1] == [
         "dotnet", str(fake_dll), "batch-combat", "--account", "13800138000", "--http", "--chapter", "69",
+        "--session",
     ]
     assert recorded["kwargs"]["timeout"] is None
+    assert recorded["session"]["Account"]["PhoneNumber"] == "13800138000"
+    assert not Path(recorded["cmd"][-1]).exists()
+
+
+def test_concurrent_cli_farms_isolate_account_files_and_reject_duplicate_account(tmp_path):
+    dll = tmp_path / "EnforceCli.dll"
+    dll.touch()
+    both_running = Barrier(3)
+    finish = Event()
+    accounts = ("13800138000", "13800138001")
+    snapshots = {}
+
+    def runner(cmd, **kwargs):
+        command, _, account, *_ = cmd[2:]
+        if command == "status":
+            payload = {"session": {"Account": {"PhoneNumber": account, "AccessToken": "mock_" + account}}}
+        else:
+            assert command == "batch-combat"
+            path = Path(cmd[-1])
+            assert json.loads(path.read_text())["Account"]["PhoneNumber"] == account
+            snapshots[account] = path
+            both_running.wait(timeout=3)
+            assert finish.wait(timeout=3)
+            payload = {"ok": True}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    client = EnforceCliClient(dll_path=dll, runner=runner)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(client.batch_combat, account, 69, 1) for account in accounts]
+        try:
+            both_running.wait(timeout=3)
+            assert client.batch_combat(accounts[0], 69, 1).payload["errorCode"] == "ACCOUNT_BUSY"
+            assert client.game_login(accounts[0]).payload["errorCode"] == "ACCOUNT_BUSY"
+            assert len(set(snapshots.values())) == 2
+        finally:
+            finish.set()
+        assert all(job.result(timeout=3).returncode == 0 for job in jobs)
+    assert all(not path.exists() for path in snapshots.values())
+
+
+@pytest.mark.parametrize("renewed", [False, True])
+def test_farm_reauth_invalidates_only_the_token_used_by_the_task(tmp_path, renewed):
+    dll = tmp_path / "EnforceCli.dll"
+    dll.touch()
+    calls = []
+
+    def runner(cmd, **kwargs):
+        command = cmd[2]
+        calls.append(command)
+        if command == "batch-combat":
+            return SimpleNamespace(returncode=1, stdout='{"requiresPhoneReauth": true}', stderr="")
+        token = "new_token" if renewed and calls.count("status") > 1 else "old_token"
+        payload = {"session": {"Account": {"AccessToken": token}}}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    client = EnforceCliClient(dll_path=dll, runner=runner)
+    assert client.batch_combat("13800138000", 69, 1).payload["requiresPhoneReauth"]
+    expected = ["status", "batch-combat", "status"]
+    if not renewed:
+        expected.append("invalidate-token")
+    assert calls == expected
 
 
 def test_enforce_cli_client_requires_env_var_and_reads_from_env(tmp_path, monkeypatch):
@@ -438,14 +510,14 @@ def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(t
     assert "工会魔物信息获取" in sent[-1]
     assert "刷图(指定关卡)" in sent[-1]
     assert "结束会话" in sent[-1]
-    assert flow._active_session is not None
+    assert flow._sessions
 
     # 选择 1：调用 guild-report 写入 12-02.xlsx 并回发
     assert flow.handle("测试群", [make_msg(4, "1")]) is True
     assert cli.calls[-1] == ["guild-report", "--account", "13800138000", "--http"]
     assert "12-02.xlsx" in sent[-1]
     assert "星火骑士团" in sent[-1]
-    assert flow._active_session is None
+    assert not flow._sessions
 
     assert len(sent_files) == 1
     chat_target, excel_path = sent_files[0]
@@ -547,12 +619,12 @@ def test_business_menu_option_3_ends_session(tmp_path):
         assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
         assert flow.handle("测试群", [make_msg(2, "1")]) is True
         assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
-        assert flow._active_session is not None
+        assert flow._sessions
 
         assert flow.handle("测试群", [make_msg(4, choice)]) is True
         assert "结束" in sent[-1]
         assert not sent_files
-        assert flow._active_session is None
+        assert not flow._sessions
 
 
 @pytest.mark.parametrize(("selection", "runs_args"), [("69 2", ["--runs", "2"]), ("69", [])])
@@ -578,7 +650,8 @@ def test_game_menu_farms_only_a_six_minute_chapter_and_reports_result(tmp_path, 
     assert not any(call[0] == "batch-combat" for call in cli.calls)
     assert flow.handle("测试群", [make_msg(7, selection)])
     assert "开始刷图" in sent[-1]
-    flow._pending_command.future.result(timeout=2)
+    assert sent[-1].startswith("@甲 角色「角色弓手」")
+    next(iter(flow._pending_commands.values())).future.result(timeout=2)
     assert not flow.poll("别的群", "other@chatroom", allowed=True)
     assert flow.handle("测试群", [make_msg(8, "游戏服务")])
     assert "任务还未结束" in sent[-1]
@@ -589,6 +662,7 @@ def test_game_menu_farms_only_a_six_minute_chapter_and_reports_result(tmp_path, 
     ]
     assert "完成 2/2 次" in sent[-1]
     assert "剩余体力 3/50" in sent[-1]
+    assert sent[-1].startswith("@甲 角色「角色弓手」")
 
 
 def test_game_profile_fetch_error_reports_unavailable_and_opens_business_menu(tmp_path):
@@ -615,7 +689,7 @@ def test_game_profile_reauth_ends_session_before_opening_business_menu(tmp_path)
         make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"),
     ])
     assert "凭证已失效" in sent[-1]
-    assert flow._active_session is None
+    assert not flow._sessions
 
 
 def test_guild_report_error_and_empty_responses_give_clear_error_reply(tmp_path):
@@ -650,4 +724,4 @@ def test_guild_report_error_and_empty_responses_give_clear_error_reply(tmp_path)
         assert flow.handle("测试群", [make_msg(4, "1")]) is True
         assert expected_substr in sent[-1]
         assert not sent_files
-        assert flow._active_session is None
+        assert not flow._sessions

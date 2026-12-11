@@ -21,6 +21,7 @@ DEFAULT_MENU_CONFIG_PATH = _PROJECT_ROOT / "data" / "menu_config.json"
 
 DEFAULT_SESSION_TTL_SECONDS = 180.0
 DEFAULT_MAX_TRANSITIONS = 8
+DEFAULT_MAX_CONCURRENT_SESSIONS = 1
 DEFAULT_EXIT_KEYWORDS = ("退出", "取消", "0")
 DEFAULT_BACK_KEYWORDS = ("返回", "上一级")
 DEFAULT_EXIT_REPLY = "已退出菜单。"
@@ -46,6 +47,11 @@ def _person(chat_name: str, message: ChatMessage) -> tuple[str, str]:
     chat = message.chatroom_id or _normalize_chat_name(chat_name)
     sender = message.sender_wxid or message.sender
     return (chat, sender)
+
+
+def _address(nickname: str, text: str) -> str:
+    name = " ".join(nickname.split())
+    return f"@{name} {text}" if name else text
 
 
 def _clean_text(message: ChatMessage) -> str | None:
@@ -83,7 +89,7 @@ class MenuContext:
 @dataclass(frozen=True)
 class _PendingCommand:
     chat_name: str
-    chatroom_id: str | None
+    nickname: str
     future: Future[str]
 
 
@@ -131,6 +137,7 @@ class MenuHandlerRegistry:
 class MenuSettings:
     session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS
     max_transitions: int = DEFAULT_MAX_TRANSITIONS
+    max_concurrent_sessions: int = DEFAULT_MAX_CONCURRENT_SESSIONS
     exit_keywords: tuple[str, ...] = DEFAULT_EXIT_KEYWORDS
     back_keywords: tuple[str, ...] = DEFAULT_BACK_KEYWORDS
     exit_reply: str = DEFAULT_EXIT_REPLY
@@ -194,6 +201,9 @@ class MenuConfig:
 
         ttl = float(settings_raw.get("session_ttl_seconds", DEFAULT_SESSION_TTL_SECONDS))
         max_trans = max(1, int(settings_raw.get("max_transitions", DEFAULT_MAX_TRANSITIONS)))
+        max_concurrent = settings_raw.get("max_concurrent_sessions", DEFAULT_MAX_CONCURRENT_SESSIONS)
+        if type(max_concurrent) is not int or max_concurrent < 1:
+            raise ValueError("max_concurrent_sessions 必须是正整数")
         exit_kw = tuple(str(k).strip() for k in settings_raw.get("exit_keywords", DEFAULT_EXIT_KEYWORDS) if str(k).strip())
         back_kw = tuple(str(k).strip() for k in settings_raw.get("back_keywords", DEFAULT_BACK_KEYWORDS) if str(k).strip())
         exit_reply = str(settings_raw.get("exit_reply", DEFAULT_EXIT_REPLY))
@@ -205,6 +215,7 @@ class MenuConfig:
             settings=MenuSettings(
                 session_ttl_seconds=max(1.0, ttl),
                 max_transitions=max_trans,
+                max_concurrent_sessions=max_concurrent,
                 exit_keywords=exit_kw,
                 back_keywords=back_kw,
                 exit_reply=exit_reply,
@@ -261,7 +272,7 @@ def _match_menu_item(node: dict[str, Any], body: str) -> dict[str, Any] | None:
 
 
 class MenuFlow:
-    """菜单状态机执行器：同一时刻仅允许一个活跃会话，结束后才可开启新会话。"""
+    """Keep independent menu sessions and background commands by chat and sender."""
 
     def __init__(
         self,
@@ -280,36 +291,45 @@ class MenuFlow:
         self.send_file = send_file or send_image
         self.mark_replied = mark_replied
         self._clock = clock
-        self._active_session: _Session | None = None
-        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="menu-command")
-        self._pending_command: _PendingCommand | None = None
+        self._sessions: dict[tuple[str, str], _Session] = {}
+        self._pending_commands: dict[tuple[str, str], _PendingCommand] = {}
+        self._worker: ThreadPoolExecutor | None = None
+        self._worker_limit = 0
+
+    def _submit(self, work: Callable[[], str], limit: int) -> Future[str]:
+        if self._worker is None or self._worker_limit != limit:
+            if self._worker is not None:
+                self._worker.shutdown(wait=False)
+            self._worker = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="menu-command")
+            self._worker_limit = limit
+        return self._worker.submit(work)
 
     def poll(
         self, chat_name: str, chatroom_id: str | None, *, allowed: bool,
     ) -> bool:
         """Deliver a finished command in the originating conversation, on the Bot thread."""
-        pending = self._pending_command
-        if pending is None or not pending.future.done():
-            return False
-        origin = pending.chatroom_id or _normalize_chat_name(pending.chat_name)
-        if (chatroom_id or _normalize_chat_name(chat_name)) != origin:
-            return False
-        if not allowed:
-            self._pending_command = None
-            return False
-        try:
-            reply = pending.future.result()
-        except Exception:
-            _LOG.exception("菜单后台命令执行失败")
-            reply = "后台命令执行失败，请稍后再试。"
-        if not self._deliver_text(pending.chat_name, reply):
-            return False
-        self._pending_command = None
-        return True
+        origin = chatroom_id or _normalize_chat_name(chat_name)
+        delivered = False
+        for key, pending in list(self._pending_commands.items()):
+            if key[0] != origin or not pending.future.done():
+                continue
+            if not allowed:
+                del self._pending_commands[key]
+                continue
+            try:
+                reply = pending.future.result()
+            except Exception:
+                _LOG.exception("菜单后台命令执行失败")
+                reply = "后台命令执行失败，请稍后再试。"
+            if self._deliver_text(pending.chat_name, _address(pending.nickname, reply)):
+                del self._pending_commands[key]
+                delivered = True
+        return delivered
 
     def _expire_if_needed(self, now: float) -> None:
-        if self._active_session is not None and now > self._active_session.expires_at:
-            self._active_session = None
+        expired = [key for key, session in self._sessions.items() if now > session.expires_at]
+        for key in expired:
+            del self._sessions[key]
 
     def handle(self, chat_name: str, messages: list[ChatMessage]) -> bool:
         snapshot = self.config.snapshot()
@@ -328,20 +348,20 @@ class MenuFlow:
             key = _person(chat_name, message)
             stamp = _stamp(message)
 
-            # 1) 入口触发词匹配：若已有未结束会话，则拒绝开启新会话并保持原会话不变
             trigger_target = snapshot.triggers.get(body)
             if trigger_target is not None:
-                if self._pending_command is not None:
+                reply = None
+                if key in self._pending_commands:
                     reply = "当前游戏任务还未结束，请等待结果。"
-                    if not self._deliver_text(chat_name, reply):
+                elif key in self._sessions or (
+                    len(self._sessions) + len(self._pending_commands) >= settings.max_concurrent_sessions
+                ):
+                    reply = settings.busy_reply
+                if reply is not None:
+                    addressed = _address(message.sender, reply)
+                    if not self._deliver_text(chat_name, addressed):
                         return True
-                    self.mark_replied(chat_name, message, reply)
-                    handled = True
-                    continue
-                if self._active_session is not None:
-                    if not self._deliver_text(chat_name, settings.busy_reply):
-                        return True
-                    self.mark_replied(chat_name, message, settings.busy_reply)
+                    self.mark_replied(chat_name, message, addressed)
                     handled = True
                     continue
                 session = _Session(
@@ -350,15 +370,15 @@ class MenuFlow:
                     after=stamp,
                     expires_at=now + settings.session_ttl_seconds,
                 )
-                self._active_session = session
+                self._sessions[key] = session
                 if not self._execute_from(chat_name, message, snapshot, trigger_target, session):
                     return True
                 handled = True
                 continue
 
             # 2) 当前活跃会话交互（仅匹配发起者本人在触发之后的消息）
-            session = self._active_session
-            if session is None or session.owner != key or stamp <= session.after:
+            session = self._sessions.get(key)
+            if session is None or stamp <= session.after:
                 continue
             current_node = snapshot.nodes.get(session.node_id)
             if not isinstance(current_node, dict):
@@ -368,10 +388,11 @@ class MenuFlow:
                 continue
 
             if body in settings.exit_keywords:
-                self._active_session = None
-                if not self._deliver_text(chat_name, settings.exit_reply):
+                del self._sessions[key]
+                reply = _address(message.sender, settings.exit_reply)
+                if not self._deliver_text(chat_name, reply):
                     return True
-                self.mark_replied(chat_name, message, settings.exit_reply)
+                self.mark_replied(chat_name, message, reply)
                 handled = True
                 continue
 
@@ -393,6 +414,7 @@ class MenuFlow:
                         invalid_reply = str(
                             current_node.get("invalid_reply") or "输入格式不正确，请重新输入或回复「退出」取消。"
                         )
+                        invalid_reply = _address(message.sender, invalid_reply)
                         session.after = stamp
                         session.expires_at = now + settings.session_ttl_seconds
                         if not self._deliver_text(chat_name, invalid_reply):
@@ -405,7 +427,7 @@ class MenuFlow:
                     session.state[field_name] = body
                 next_id = str(current_node.get("next", "")).strip()
                 if not next_id:
-                    self._active_session = None
+                    del self._sessions[key]
                     continue
                 session.after = stamp
                 session.expires_at = now + settings.session_ttl_seconds
@@ -442,44 +464,42 @@ class MenuFlow:
 
         for _ in range(max_steps):
             if not current_id:
-                self._active_session = None
+                self._sessions.pop(session.owner, None)
                 break
             node = snapshot.nodes.get(current_id)
             if not isinstance(node, dict):
                 _LOG.warning("[MenuFlow] 未找到节点配置: %s", current_id)
-                self._active_session = None
-                if not self._send_and_record(chat_name, "菜单配置异常，已结束本次会话。", replies):
+                self._sessions.pop(session.owner, None)
+                if not self._send_and_record(chat_name, message.sender, "菜单配置异常，已结束本次会话。", replies):
                     return False
                 break
 
             node_type = str(node.get("type", "")).strip()
             if node_type == "menu":
                 text = _render_menu(node, session.state)
-                if text and not self._send_and_record(chat_name, text, replies):
+                if text and not self._send_and_record(chat_name, message.sender, text, replies):
                     return False
                 session.node_id = current_id
-                self._active_session = session
                 break
 
             if node_type == "input":
                 raw_prompt = str(node.get("prompt", ""))
                 prompt = raw_prompt.format_map(_SafeFormatDict(session.state)) if raw_prompt else ""
-                if prompt and not self._send_and_record(chat_name, prompt, replies):
+                if prompt and not self._send_and_record(chat_name, message.sender, prompt, replies):
                     return False
                 session.node_id = current_id
-                self._active_session = session
                 break
 
             if node_type == "reply":
                 raw_text = str(node.get("text", ""))
                 text = raw_text.format_map(_SafeFormatDict(session.state)) if raw_text else ""
-                if text and not self._send_and_record(chat_name, text, replies):
+                if text and not self._send_and_record(chat_name, message.sender, text, replies):
                     return False
                 next_id = node.get("next")
                 if isinstance(next_id, str) and next_id.strip():
                     current_id = next_id.strip()
                     continue
-                self._active_session = None
+                self._sessions.pop(session.owner, None)
                 break
 
             if node_type == "command":
@@ -487,8 +507,8 @@ class MenuFlow:
                 handler = self.registry.get(handler_name)
                 if handler is None:
                     _LOG.warning("[MenuFlow] 命令未注册: %s (node=%s)", handler_name, current_id)
-                    self._active_session = None
-                    if not self._send_and_record(chat_name, f"命令未注册（{handler_name}），已结束本次会话。", replies):
+                    self._sessions.pop(session.owner, None)
+                    if not self._send_and_record(chat_name, message.sender, f"命令未注册（{handler_name}），已结束本次会话。", replies):
                         return False
                     break
 
@@ -508,22 +528,23 @@ class MenuFlow:
                     result = _normalize_result(handler(ctx))
                 except Exception:
                     _LOG.exception("[MenuFlow] 命令执行失败: %s (node=%s)", handler_name, current_id)
-                    self._active_session = None
-                    if not self._send_and_record(chat_name, "命令执行失败，已结束本次会话。", replies):
+                    self._sessions.pop(session.owner, None)
+                    if not self._send_and_record(chat_name, message.sender, "命令执行失败，已结束本次会话。", replies):
                         return False
                     break
 
                 if result.data:
                     session.state.update(result.data)
                 if result.reply:
-                    if not self._send_and_record(chat_name, result.reply, replies):
+                    if not self._send_and_record(chat_name, message.sender, result.reply, replies):
                         return False
 
                 if result.background is not None:
-                    self._pending_command = _PendingCommand(
-                        chat_name, message.chatroom_id, self._worker.submit(result.background),
+                    self._pending_commands[session.owner] = _PendingCommand(
+                        chat_name, message.sender,
+                        self._submit(result.background, snapshot.settings.max_concurrent_sessions),
                     )
-                    self._active_session = None
+                    self._sessions.pop(session.owner, None)
                     break
 
                 on_return = node.get("on_return") or {}
@@ -538,24 +559,25 @@ class MenuFlow:
                     current_id = next_target.strip()
                     continue
                 if not node.get("keep_session"):
-                    self._active_session = None
+                    self._sessions.pop(session.owner, None)
                 break
 
             _LOG.warning("[MenuFlow] 不支持的节点类型: %s (node=%s)", node_type, current_id)
-            self._active_session = None
-            if not self._send_and_record(chat_name, "菜单配置异常，已结束本次会话。", replies):
+            self._sessions.pop(session.owner, None)
+            if not self._send_and_record(chat_name, message.sender, "菜单配置异常，已结束本次会话。", replies):
                 return False
             break
         else:
             _LOG.warning("[MenuFlow] 节点跳转次数超过上限 %d，中止会话 (node=%s)", max_steps, current_id)
-            self._active_session = None
-            if not self._send_and_record(chat_name, "命令跳转次数超限，已中止本次会话。", replies):
+            self._sessions.pop(session.owner, None)
+            if not self._send_and_record(chat_name, message.sender, "命令跳转次数超限，已中止本次会话。", replies):
                 return False
 
         self.mark_replied(chat_name, message, "\n".join(replies))
         return True
 
-    def _send_and_record(self, chat_name: str, text: str, replies: list[str]) -> bool:
+    def _send_and_record(self, chat_name: str, nickname: str, text: str, replies: list[str]) -> bool:
+        text = _address(nickname, text)
         if not self._deliver_text(chat_name, text):
             return False
         replies.append(text)

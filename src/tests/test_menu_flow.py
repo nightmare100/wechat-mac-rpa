@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 
@@ -71,6 +72,51 @@ def make_harness(tmp_path: Path, config_data: dict, registry: MenuHandlerRegistr
     return flow, cfg_path, sent_texts, sent_images, marked, now_holder
 
 
+@pytest.mark.parametrize("second_nickname", ["乙", "甲"])
+def test_concurrent_sessions_and_jobs_reply_to_their_own_nicknames(tmp_path, second_nickname):
+    both_running = Barrier(3)
+    finish = Event()
+    registry = MenuHandlerRegistry()
+
+    @registry.command("test.work")
+    def work(ctx):
+        owner = ctx.sender_key[1]
+
+        def run():
+            both_running.wait(timeout=3)
+            assert finish.wait(timeout=3)
+            return f"{owner}的任务已完成"
+
+        return CommandResult(reply="任务已开始", background=run)
+
+    flow, _, sent, _, _, _ = make_harness(tmp_path, {
+        "settings": {"max_concurrent_sessions": 2, "busy_reply": "当前已满"},
+        "triggers": {"游戏服务": "menu"},
+        "nodes": {
+            "menu": {"type": "menu", "title": "开始", "items": [{"key": "1", "next": "work"}]},
+            "work": {"type": "command", "handler": "test.work"},
+        },
+    }, registry)
+    a = {"sender": "甲", "wxid": "a"}
+    b = {"sender": second_nickname, "wxid": "b"}
+    flow.handle("测试群", [make_msg(1, "游戏服务", **a), make_msg(2, "游戏服务", **b)])
+    assert sent == [("测试群", "@甲 开始"), ("测试群", f"@{second_nickname} 开始")]
+    flow.handle("测试群", [make_msg(3, "1", **b), make_msg(4, "1", **a)])
+    try:
+        both_running.wait(timeout=3)
+        flow.handle("测试群", [make_msg(5, "游戏服务", sender="丙", wxid="c")])
+        assert sent[-1] == ("测试群", "@丙 当前已满")
+        assert not flow.poll("别的群", "other@chatroom", allowed=True)
+    finally:
+        finish.set()
+    for pending in flow._pending_commands.values():
+        pending.future.result(timeout=3)
+    assert flow.poll("测试群", "room@chatroom", allowed=True)
+    assert sent[-2:] == [("测试群", f"@{second_nickname} b的任务已完成"), ("测试群", "@甲 a的任务已完成")]
+    flow.handle("测试群", [make_msg(6, "游戏服务", sender="丙", wxid="c")])
+    assert sent[-1] == ("测试群", "@丙 开始")
+
+
 def test_trigger_opens_menu_and_selects_item_by_key_or_alias(tmp_path):
     cfg = {
         "triggers": {"游戏服务": "root_menu"},
@@ -98,7 +144,7 @@ def test_trigger_opens_menu_and_selects_item_by_key_or_alias(tmp_path):
 
     # 按别名选择
     assert flow.handle("测试群", [make_msg(2, "说明")]) is True
-    assert sent[-1] == ("测试群", "这里是说明文档")
+    assert sent[-1] == ("测试群", "@甲 这里是说明文档")
     assert marked[-1][1] == 2
 
     # 终结节点后会话已结束，再次发送「说明」不再拦截
@@ -143,7 +189,7 @@ def test_command_return_value_chains_to_next_command_with_shared_state(tmp_path)
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
     assert flow.handle("测试群", [make_msg(2, "1")]) is True
-    assert [t for _, t in sent[1:]] == ["第一步完成", "第二步收到:42"]
+    assert [t for _, t in sent[1:]] == ["@甲 第一步完成", "@甲 第二步收到:42"]
     assert calls[0] == ("a", {"mode": "fast"}, {})
     assert calls[1] == ("b", {}, {"val": 42})
 
@@ -180,13 +226,13 @@ def test_command_return_value_normalization_and_wildcard_fallback(tmp_path):
     flow, _, sent, _, _, _ = make_harness(tmp_path, cfg, reg)
 
     assert flow.handle("测试群", [make_msg(1, "服务A")]) is True
-    assert sent[-1][1] == "命中字符串分支"
+    assert sent[-1][1] == "@甲 命中字符串分支"
 
     assert flow.handle("测试群", [make_msg(2, "服务B")]) is True
-    assert sent[-1][1] == "命中布尔分支"
+    assert sent[-1][1] == "@甲 命中布尔分支"
 
     assert flow.handle("测试群", [make_msg(3, "服务C")]) is True
-    assert sent[-1][1] == "命中通配符"
+    assert sent[-1][1] == "@甲 命中通配符"
 
 
 def test_command_can_jump_to_submenu_and_support_back_and_exit(tmp_path):
@@ -229,7 +275,7 @@ def test_command_can_jump_to_submenu_and_support_back_and_exit(tmp_path):
 
     # 退出
     assert flow.handle("测试群", [make_msg(4, "0")]) is True
-    assert sent[-1][1] == "拜拜"
+    assert sent[-1][1] == "@甲 拜拜"
 
     # 已退出后再发 1 不拦截
     assert flow.handle("测试群", [make_msg(5, "1")]) is False
@@ -260,25 +306,25 @@ def test_active_session_blocks_new_session_until_finished(tmp_path):
 
     # 甲在会话未结束前再次触发新会话 -> 拒绝并保持原会话
     assert flow.handle("测试群", [make_msg(2, "其他服务", sender="甲", wxid="wx_a")]) is True
-    assert sent[-1][1] == "会话进行中，请先结束当前会话。"
+    assert sent[-1][1] == "@甲 会话进行中，请先结束当前会话。"
 
     # 乙在甲会话未结束前触发新会话 -> 同样拒绝并保持原会话
     assert flow.handle("测试群", [make_msg(3, "游戏服务", sender="乙", wxid="wx_b")]) is True
-    assert sent[-1][1] == "会话进行中，请先结束当前会话。"
+    assert sent[-1][1] == "@乙 会话进行中，请先结束当前会话。"
 
     # 甲完成原会话
     assert flow.handle("测试群", [make_msg(4, "1", sender="甲", wxid="wx_a")]) is True
-    assert sent[-1][1] == "主菜单完成"
+    assert sent[-1][1] == "@甲 主菜单完成"
 
     # 会话结束后，乙可以开启新会话
     assert flow.handle("测试群", [make_msg(5, "其他服务", sender="乙", wxid="wx_b")]) is True
-    assert sent[-1][1] == "其他服务已开启"
+    assert sent[-1][1] == "@乙 其他服务已开启"
 
     # 再次开启后模拟超时释放
     assert flow.handle("测试群", [make_msg(6, "游戏服务", sender="甲", wxid="wx_a")]) is True
     now[0] += 61.0
     assert flow.handle("测试群", [make_msg(7, "其他服务", sender="乙", wxid="wx_b")]) is True
-    assert sent[-1][1] == "其他服务已开启"
+    assert sent[-1][1] == "@乙 其他服务已开启"
 
 
 def test_unrelated_messages_and_other_senders_pass_through(tmp_path):
@@ -302,7 +348,7 @@ def test_unrelated_messages_and_other_senders_pass_through(tmp_path):
     assert flow.handle("测试群", [make_msg(3, "今天天气不错", sender="甲", wxid="wx_a")]) is False
     # 甲随后发 "1" 仍可命中
     assert flow.handle("测试群", [make_msg(4, "1", sender="甲", wxid="wx_a")]) is True
-    assert sent[-1][1] == "ok"
+    assert sent[-1][1] == "@甲 ok"
 
 
 def test_cycle_protection_stops_at_max_transitions(tmp_path):
@@ -349,7 +395,7 @@ def test_reply_template_missing_key_does_not_crash(tmp_path):
     flow, _, sent, _, _, _ = make_harness(tmp_path, cfg)
 
     assert flow.handle("测试群", [make_msg(1, "模板")]) is True
-    assert sent[-1][1] == "你好 {missing_key}"
+    assert sent[-1][1] == "@甲 你好 {missing_key}"
 
 
 def test_session_expires_after_ttl(tmp_path):
@@ -380,7 +426,7 @@ def test_config_hot_reload_and_invalid_json_keeps_previous_snapshot(tmp_path):
     flow, cfg_path, sent, _, _, _ = make_harness(tmp_path, cfg_v1)
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-    assert sent[-1][1] == "版本1"
+    assert sent[-1][1] == "@甲 版本1"
 
     # 写入合法 v2 并确保 mtime 变化
     cfg_v2 = {
@@ -392,7 +438,7 @@ def test_config_hot_reload_and_invalid_json_keeps_previous_snapshot(tmp_path):
     os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
 
     assert flow.handle("测试群", [make_msg(2, "游戏服务")]) is True
-    assert sent[-1][1] == "版本2"
+    assert sent[-1][1] == "@甲 版本2"
 
     # 写入非法 JSON -> 保留 v2 不崩溃
     cfg_path.write_text("{invalid json", encoding="utf-8")
@@ -400,7 +446,7 @@ def test_config_hot_reload_and_invalid_json_keeps_previous_snapshot(tmp_path):
     os.utime(cfg_path, ns=(st2.st_atime_ns, st2.st_mtime_ns + 2_000_000))
 
     assert flow.handle("测试群", [make_msg(3, "游戏服务")]) is True
-    assert sent[-1][1] == "版本2"
+    assert sent[-1][1] == "@甲 版本2"
 
 
 def test_registry_rejects_duplicate_command_name():
@@ -434,7 +480,7 @@ def test_default_menu_config_loads_and_triggers_game_service():
 
     # 回复退出结束会话
     assert flow.handle("测试群", [make_msg(3, "退出")]) is True
-    assert sent[-1][1] == "已退出菜单。"
+    assert sent[-1][1] == "@甲 已退出菜单。"
 
 
 def test_default_registry_handlers_cover_all_commands_in_default_config():
@@ -509,7 +555,7 @@ def test_wechat_bot_menu_flow_respects_group_config_override(monkeypatch, tmp_pa
     assert sent == []
     # 已开启群正常拦截回复
     assert bot._handle_menu_flow("允许群", [make_msg(2, "游戏服务", chat_name="允许群")], "t2") is True
-    assert sent == [("允许群", "群内已开启菜单")]
+    assert sent == [("允许群", "@甲 群内已开启菜单")]
     assert marked[-1][1] == 2
 
 
@@ -549,19 +595,19 @@ def test_input_node_collects_validated_value_and_passes_to_command(tmp_path):
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务", sender="甲", wxid="wx_a")]) is True
     assert flow.handle("测试群", [make_msg(2, "1", sender="甲", wxid="wx_a")]) is True
-    assert sent[-1][1] == "请输入11位手机号："
+    assert sent[-1][1] == "@甲 请输入11位手机号："
 
     # 其他人消息放行
     assert flow.handle("测试群", [make_msg(3, "13800138000", sender="乙", wxid="wx_b")]) is False
 
     # 格式错误提示重输，会话不结束
     assert flow.handle("测试群", [make_msg(4, "12345", sender="甲", wxid="wx_a")]) is True
-    assert sent[-1][1] == "手机号格式不对，请重输或回复退出。"
+    assert sent[-1][1] == "@甲 手机号格式不对，请重输或回复退出。"
 
     # 正确手机号 -> 存入 state 并跳转到 command
     assert flow.handle("测试群", [make_msg(5, "13800138000", sender="甲", wxid="wx_a")]) is True
     assert received == ["13800138000"]
-    assert sent[-1][1] == "收到手机号:13800138000"
+    assert sent[-1][1] == "@甲 收到手机号:13800138000"
 
     # 会话已结束
     assert flow.handle("测试群", [make_msg(6, "13800138000", sender="甲", wxid="wx_a")]) is False
@@ -590,7 +636,7 @@ def test_input_node_supports_back_and_exit(tmp_path):
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
     assert flow.handle("测试群", [make_msg(2, "1")]) is True
-    assert sent[-1][1] == "请输入手机号："
+    assert sent[-1][1] == "@甲 请输入手机号："
 
     # 返回主菜单
     assert flow.handle("测试群", [make_msg(3, "返回")]) is True
@@ -599,7 +645,7 @@ def test_input_node_supports_back_and_exit(tmp_path):
     # 再次进入 input 后退出
     assert flow.handle("测试群", [make_msg(4, "1")]) is True
     assert flow.handle("测试群", [make_msg(5, "退出")]) is True
-    assert sent[-1][1] == "已取消"
+    assert sent[-1][1] == "@甲 已取消"
     assert flow.handle("测试群", [make_msg(6, "13800138000")]) is False
 
 

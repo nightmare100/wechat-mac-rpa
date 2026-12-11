@@ -10,6 +10,8 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Any, Callable
 
 from src.bot.guild_excel import GuildExcelError, _OUTBOX, write_guild_report_to_workbook
@@ -47,6 +49,8 @@ class EnforceCliClient:
         )
         self.timeout = timeout
         self._runner = runner or subprocess.run
+        self._account_lock = Lock()
+        self._farming_accounts: set[str] = set()
 
     @property
     def dll_path(self) -> Path | None:
@@ -118,32 +122,73 @@ class EnforceCliClient:
             raw_stderr=stderr,
         )
 
+    def _run_account(self, account: str, args: list[str]) -> EnforceCliResult:
+        with self._account_lock:
+            if account in self._farming_accounts:
+                return EnforceCliResult(1, {
+                    "ok": False, "errorCode": "ACCOUNT_BUSY", "error": "这个游戏账号正在刷图",
+                }, "", "")
+            return self.run(args)
+
     def status(self, phone: str) -> EnforceCliResult:
-        return self.run(["status", "--phone", phone])
+        return self._run_account(phone, ["status", "--phone", phone])
 
     def login_token(self, account: str) -> EnforceCliResult:
-        return self.run(["login-token", "--account", account, "--http"])
+        return self._run_account(account, ["login-token", "--account", account, "--http"])
 
     def send_sms(self, phone: str) -> EnforceCliResult:
-        return self.run(["send-sms", "--phone", phone, "--http"])
+        return self._run_account(phone, ["send-sms", "--phone", phone, "--http"])
 
     def login_phone(self, phone: str, captcha: str) -> EnforceCliResult:
-        return self.run(["login-phone", "--phone", phone, "--captcha", captcha, "--http"])
+        return self._run_account(phone, ["login-phone", "--phone", phone, "--captcha", captcha, "--http"])
 
     def game_login(self, account: str) -> EnforceCliResult:
-        return self.run(["game-login", "--account", account, "--http"])
+        return self._run_account(account, ["game-login", "--account", account, "--http"])
 
     def guild_report(self, account: str) -> EnforceCliResult:
-        return self.run(["guild-report", "--account", account, "--http"])
+        return self._run_account(account, ["guild-report", "--account", account, "--http"])
 
     def battle_chapters(self) -> EnforceCliResult:
         return self.run(["battle-chapters"])
 
     def batch_combat(self, account: str, chapter: int, runs: int | None) -> EnforceCliResult:
+        with self._account_lock:
+            if account in self._farming_accounts:
+                return EnforceCliResult(1, {"ok": False, "errorCode": "ACCOUNT_BUSY"}, "", "")
+            cached = self.run(["status", "--account", account])
+            if cached.returncode != 0:
+                return cached
+            session = cached.payload.get("session")
+            token = _session_token(session)
+            if not token:
+                return EnforceCliResult(2, {"requiresPhoneReauth": True}, "", "")
+            self._farming_accounts.add(account)
+
         args = ["batch-combat", "--account", account, "--http", "--chapter", str(chapter)]
         if runs is not None:
             args.extend(["--runs", str(runs)])
-        return self.run(args, long_running=True)
+        try:
+            # The CLI can invalidate a token by rewriting its entire session file.
+            # Give each long-running process a private copy of just its account.
+            with TemporaryDirectory(prefix="enforce-combat-") as folder:
+                isolated = Path(folder) / "session.json"
+                isolated.write_text(json.dumps(session), encoding="utf-8")
+                result = self.run([*args, "--session", str(isolated)], long_running=True)
+            if result.payload.get("requiresPhoneReauth") is True:
+                with self._account_lock:
+                    current = self.run(["status", "--account", account])
+                    if _session_token(current.payload.get("session")) == token:
+                        self.run(["invalidate-token", "--account", account])
+            return result
+        finally:
+            with self._account_lock:
+                self._farming_accounts.remove(account)
+
+
+def _session_token(session: Any) -> str:
+    account = session.get("Account") if isinstance(session, dict) else None
+    token = account.get("AccessToken") if isinstance(account, dict) else None
+    return token if isinstance(token, str) else ""
 
 
 def _safe_account_info(payload: dict[str, Any]) -> tuple[str, str]:
@@ -161,6 +206,8 @@ def _safe_account_info(payload: dict[str, Any]) -> tuple[str, str]:
 
 def _farm_result(result: EnforceCliResult, chapter: int) -> str:
     payload = result.payload
+    if payload.get("errorCode") == "ACCOUNT_BUSY":
+        return "这个游戏账号正在刷图，请等待当前任务结束。"
     if result.returncode == 2 or payload.get("requiresPhoneReauth") is True:
         return "游戏登录凭证已失效，请重新发送「游戏服务」进行手机验证码登录。"
     if result.returncode == 0 and payload.get("ok") is True:
@@ -229,11 +276,13 @@ def register_account_handlers(
         display = f"{nick}（{phone}）" if nick else phone
         status = "登录成功（本地凭证有效）。" if cached else "登录成功！"
         profile = game.payload.get("gameSession")
+        role_name = ""
         if game.returncode == 0 and game.payload.get("ok") is True and isinstance(profile, dict) and profile:
+            role_name = " ".join(str(profile.get("NickName") or "").split())
             power = profile.get("BattlePower")
             battle_power = f"{power:,}" if type(power) is int else "未知"
             details = (
-                f"角色昵称：{profile.get('NickName') or '未知'}\n"
+                f"角色昵称：{role_name or '未知'}\n"
                 f"等级：{profile.get('Level', '未知')}\n"
                 f"公会：{profile.get('GuildName') or '无'}\n"
                 f"战力：{battle_power}\n"
@@ -244,7 +293,7 @@ def register_account_handlers(
         return CommandResult(
             outcome="logged_in",
             reply=f"账号 {display} {status}\n{details}",
-            data={"uid": uid, "nick_name": nick, "display_name": nick or phone},
+            data={"uid": uid, "nick_name": nick, "display_name": nick or phone, "role_name": role_name},
         )
 
     def check_status(ctx: MenuContext) -> CommandResult:
@@ -333,9 +382,10 @@ def register_account_handlers(
             return CommandResult(outcome="retry", reply=f"关卡 {chapter} 不在 6 分钟关卡列表中，请重新输入。")
 
         mode = f"刷 {runs} 次" if runs is not None else "刷完可用体力"
+        role = f"角色「{ctx.state.get('role_name') or '未知'}」"
         return CommandResult(
-            reply=f"开始刷图，关卡 {chapter}，{mode}。完成后会回复结果。",
-            background=lambda: _farm_result(cli.batch_combat(phone, chapter, runs), chapter),
+            reply=f"{role} 开始刷图，关卡 {chapter}，{mode}。完成后会回复结果。",
+            background=lambda: f"{role} {_farm_result(cli.batch_combat(phone, chapter, runs), chapter)}",
         )
 
     def guild_report(ctx: MenuContext) -> CommandResult:

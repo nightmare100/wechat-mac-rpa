@@ -1,6 +1,7 @@
 """Scoped group command for compiling guild screenshots into an Excel file."""
 
 import difflib
+import fcntl
 import hashlib
 import json
 import logging
@@ -12,8 +13,10 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -401,7 +404,7 @@ def _is_low_res_image(width: int, height: int) -> bool:
     return False
 
 
-def create_workbook(request, command, perception, directory, *, skill=_SKILL):
+def _prepare_workbook(request, command, perception, directory, *, skill=_SKILL):
     if not (skill / "SKILL.md").is_file() or not (skill / "scripts/export.py").is_file():
         raise GuildExcelError("本机缺少 guild-monster-excel 技能。")
     window_minutes = request.window_minutes
@@ -456,6 +459,15 @@ def create_workbook(request, command, perception, directory, *, skill=_SKILL):
         len(paths), request.nickname, request.sheet, request.filename, window_minutes, min_w, min_h,
     )
     records = _run_codex(request, paths, directory, skill)
+    return partial(_export_workbook, request, records, directory, skill)
+
+
+def create_workbook(request, command, perception, directory, *, skill=_SKILL):
+    export = _prepare_workbook(request, command, perception, directory, skill=skill)
+    return export()
+
+
+def _export_workbook(request, records, directory, skill):
     output = directory / request.filename
     try:
         subprocess.run(
@@ -836,6 +848,36 @@ def _extract_guild_report_rows(payload: dict) -> list[tuple[str, float | None, f
     return rows
 
 
+@contextmanager
+def _workbook_lock(workbook: Path):
+    """Serialize read-modify-replace across both writers and Bot processes."""
+    workbook = workbook.resolve()
+    workbook.parent.mkdir(parents=True, exist_ok=True)
+    lock = workbook.with_name(f".{workbook.name}.lock")
+    # Keep the lock file so all processes always lock the same inode.
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _publish_workbook(output: Path, workbook: Path, outbox: Path) -> Path:
+    """Keep the delivery snapshot independent of subsequent workbook updates."""
+    outbox.mkdir(parents=True, exist_ok=True)
+    delivery_dir = Path(mkdtemp(prefix="job-", dir=outbox))
+    delivery_file = delivery_dir / workbook.name
+    try:
+        shutil.copyfile(output, delivery_file)
+        with TemporaryDirectory(dir=workbook.parent, prefix=".update-") as stage:
+            staged_workbook = Path(stage) / workbook.name
+            shutil.copyfile(output, staged_workbook)
+            os.replace(staged_workbook, workbook)
+    except OSError:
+        delivery_file.unlink(missing_ok=True)
+        delivery_dir.rmdir()
+        raise
+    return delivery_file
+
+
 def write_guild_report_to_workbook(
     payload: dict,
     group_scope: str,
@@ -863,7 +905,7 @@ def write_guild_report_to_workbook(
     group_key = hashlib.sha256((group_scope or "default").encode("utf-8")).hexdigest()
     workbook_path = workbooks_dir / group_key / target_filename
 
-    with TemporaryDirectory(prefix="guild-report-excel-") as directory:
+    with TemporaryDirectory(prefix="guild-report-excel-") as directory, _workbook_lock(workbook_path):
         staged = Path(directory) / target_filename
         if workbook_path.is_file():
             shutil.copyfile(workbook_path, staged)
@@ -889,20 +931,7 @@ def write_guild_report_to_workbook(
 
         sheet_count, members_count, matched_count = _inspect_workbook_sheet(staged, actual_sheet)
 
-        outbox_dir.mkdir(parents=True, exist_ok=True)
-        delivery_dir = Path(mkdtemp(prefix="job-", dir=outbox_dir))
-        delivery_file = delivery_dir / target_filename
-        try:
-            shutil.copyfile(staged, delivery_file)
-            workbook_path.parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=workbook_path.parent, prefix=".update-") as update_stage:
-                staged_wb = Path(update_stage) / target_filename
-                shutil.copyfile(staged, staged_wb)
-                os.replace(staged_wb, workbook_path)
-        except OSError:
-            delivery_file.unlink(missing_ok=True)
-            delivery_dir.rmdir()
-            raise
+        delivery_file = _publish_workbook(staged, workbook_path, outbox_dir)
 
     return delivery_file, actual_sheet, sheet_count, members_count, matched_count
 
@@ -916,7 +945,7 @@ class GuildExcelFlow:
         send_text,
         send_file,
         *,
-        worker=create_workbook,
+        worker=None,
         merger=merge_group_workbooks,
         outbox=_OUTBOX,
         group_config=None,
@@ -1022,37 +1051,22 @@ class GuildExcelFlow:
         self.send_text(chat_name, reply)
         return reply
 
-    def _publish_workbook(self, output: Path, workbook: Path, filename: str) -> Path:
-        # 先保存发送时的版本。后续任务只替换主工作簿，不修改已交给微信的文件。
-        self.outbox.mkdir(parents=True, exist_ok=True)
-        delivery_dir = Path(mkdtemp(prefix="job-", dir=self.outbox))
-        delivery_file = delivery_dir / filename
-        try:
-            shutil.copyfile(output, delivery_file)
-            workbook.parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=workbook.parent, prefix=".update-") as stage:
-                staged_workbook = Path(stage) / filename
-                shutil.copyfile(output, staged_workbook)
-                os.replace(staged_workbook, workbook)
-        except OSError:
-            delivery_file.unlink(missing_ok=True)
-            delivery_dir.rmdir()
-            raise
-        return delivery_file
-
     def _append_workbook(self, request, command):
         # 群 ID 用作隔离范围，避免同名群互相读取统计数据。
         group_key = hashlib.sha256(command.chatroom_id.encode("utf-8")).hexdigest()
         workbook = self.workbooks / group_key / request.filename
         with TemporaryDirectory(prefix="guild-excel-") as directory:
             directory = Path(directory)
-            if workbook.is_file():
-                staged_input = directory / request.filename
-                shutil.copyfile(workbook, staged_input)
-                _drop_existing_sheet(staged_input, request.sheet)
-            output = self.worker(request, command, self.perception, directory)
-            _check_roster_overlap(output, workbook.parent, request.filename, request.sheet)
-            return self._publish_workbook(output, workbook, request.filename)
+            args = (request, command, self.perception, directory)
+            export = _prepare_workbook(*args) if self.worker is None else partial(self.worker, *args)
+            with _workbook_lock(workbook):
+                if workbook.is_file():
+                    staged_input = directory / request.filename
+                    shutil.copyfile(workbook, staged_input)
+                    _drop_existing_sheet(staged_input, request.sheet)
+                output = export()
+                _check_roster_overlap(output, workbook.parent, request.filename, request.sheet)
+                return _publish_workbook(output, workbook, self.outbox)
 
     def _edit_workbook(
         self,
@@ -1062,13 +1076,13 @@ class GuildExcelFlow:
     ) -> Path:
         group_key = hashlib.sha256(command.chatroom_id.encode("utf-8")).hexdigest()
         workbook = self.workbooks / group_key / request.filename
-        if not workbook.is_file():
-            raise GuildExcelError(f"未找到文件「{request.filename}」，请先生成 Excel 或检查文件名。")
-        with TemporaryDirectory(prefix="guild-excel-edit-") as directory:
+        with TemporaryDirectory(prefix="guild-excel-edit-") as directory, _workbook_lock(workbook):
+            if not workbook.is_file():
+                raise GuildExcelError(f"未找到文件「{request.filename}」，请先生成 Excel 或检查文件名。")
             staged = Path(directory) / request.filename
             shutil.copyfile(workbook, staged)
             actual_sheet, matched_name, old_display, new_display = edit_workbook_file(staged, request)
-            delivery_file = self._publish_workbook(staged, workbook, request.filename)
+            delivery_file = _publish_workbook(staged, workbook, self.outbox)
         field_label = "战力" if request.field == "power" else "魔物得分"
         detail = f"已将「{matched_name}」的{field_label}从 {old_display} 改为 {new_display}"
         edit_box.append((actual_sheet, detail))

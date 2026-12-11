@@ -2,6 +2,7 @@
   "settings": {
     "session_ttl_seconds": 180,
     "max_transitions": 8,
+    "max_concurrent_sessions": 3,
     "exit_keywords": ["退出", "取消", "0"],
     "back_keywords": ["返回", "上一级"],
     "exit_reply": "已退出菜单。",

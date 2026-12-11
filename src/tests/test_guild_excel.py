@@ -100,6 +100,107 @@ def test_workbook_uses_scoped_images_and_skill_exporter(tmp_path, monkeypatch):
         workbook.close()
 
 
+def test_screenshot_export_preserves_menu_write_during_recognition(tmp_path, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from io import BytesIO
+    from threading import Event
+
+    from openpyxl import load_workbook
+    from PIL import Image
+
+    from src.bot import guild_excel
+
+    if not (guild_excel._SKILL / "scripts/export.py").is_file():
+        pytest.skip("local guild-monster-excel skill is not installed")
+    started, resume = Event(), Event()
+    png = BytesIO()
+    Image.new("RGB", (1080, 2400)).save(png, format="PNG")
+    perception = Mock()
+    perception.recent_group_messages.return_value = [message()]
+    perception.client.read_bytes.return_value = png.getvalue()
+
+    def recognize(request, images, directory, skill):
+        started.set()
+        assert resume.wait(timeout=5)
+        records = directory / "recognition.json"
+        records.write_text(json.dumps({
+            "members": [{"name": "截图成员", "power": 2_000_000}],
+            "scores": [{"name": "截图成员", "score": 3_000_000_000}],
+        }), encoding="utf-8")
+        return records
+
+    monkeypatch.setattr(guild_excel, "_run_codex", recognize)
+    outbox = tmp_path / "outbox"
+    flow = guild_excel.GuildExcelFlow(perception, Mock(), Mock(), outbox=outbox)
+    cmd = message(text="请读取小明的图片，工作表:截图队，最终输出:12-11.xlsx",
+                  create_time=1100, local_id=2, message_type="text")
+    payload = {
+        "guildName": "菜单队",
+        "members": [{"userId": 1, "nickName": "菜单成员", "battlePower": 5_000_000}],
+    }
+    try:
+        flow.handle("群", cmd)
+        try:
+            assert started.wait(timeout=5)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                menu_job = pool.submit(guild_excel.write_guild_report_to_workbook,
+                                       payload, cmd.chatroom_id, filename="12-11.xlsx", outbox=outbox)
+                try:
+                    menu_snapshot, *_ = menu_job.result(timeout=2)
+                finally:
+                    resume.set()
+            screenshot_snapshot = flow.jobs[0][1].result(timeout=5)
+            for path, expected in (
+                (menu_snapshot, ["菜单队"]),
+                (screenshot_snapshot, ["菜单队", "截图队"]),
+                (next(flow.workbooks.glob("*/12-11.xlsx")), ["菜单队", "截图队"]),
+            ):
+                book = load_workbook(path, read_only=True)
+                try:
+                    assert book.sheetnames == expected
+                finally:
+                    book.close()
+        finally:
+            resume.set()
+    finally:
+        flow.executor.shutdown()
+
+
+def test_menu_write_waits_only_for_the_target_workbook(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import sha256
+    from threading import Event
+
+    from src.bot import guild_excel
+
+    outbox = tmp_path / "outbox"
+    room = "abc@chatroom"
+    group_key = sha256(room.encode()).hexdigest()
+    locked = tmp_path / "workbooks" / group_key / "12-11.xlsx"
+    started = Event()
+    payload = {
+        "guildName": "菜单队",
+        "members": [{"userId": 1, "nickName": "菜单成员", "battlePower": 5_000_000}],
+    }
+
+    def write_locked():
+        started.set()
+        return guild_excel.write_guild_report_to_workbook(payload, room, filename=locked.name, outbox=outbox)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with guild_excel._workbook_lock(locked):
+            waiting = pool.submit(write_locked)
+            assert started.wait(timeout=2)
+            other = pool.submit(guild_excel.write_guild_report_to_workbook,
+                                payload, room, filename="12-12.xlsx", outbox=outbox)
+            assert other.result(timeout=2)[0].is_file()
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=0.1)
+        assert waiting.result(timeout=2)[0].is_file()
+        assert locked.is_file()
+
+
 def test_workbook_rejects_thumbnail_images_before_calling_codex(tmp_path, monkeypatch):
     from io import BytesIO
     from PIL import Image
