@@ -62,6 +62,60 @@ class TestWeChatBot:
 
         bot.guild_excel_flow.poll.assert_called_once_with("测试群")
 
+    def test_excel_help_and_another_users_menu_input_are_handled_in_the_same_tick(
+        self, bot, monkeypatch, tmp_path,
+    ):
+        from src.bot.guild_excel import GuildExcelFlow
+        from src.bot.menu_flow import MenuConfig, MenuFlow, MenuHandlerRegistry
+
+        monkeypatch.setenv("ENABLE_GUILD_MONSTER_EXCEL", "1")
+        monkeypatch.setenv("ENABLE_MENU_FLOW", "1")
+        bot.group_config = None
+        bot.policy = Mock()
+        bot.policy.should_reply.return_value = True
+        bot.sender = Mock(silent_mode=False)
+        bot.sender.send.return_value = ActionResult(success=True)
+        bot.generator.generate = Mock()
+        group = "测试群"
+        group_id = "test@chatroom"
+        config = tmp_path / "menus.json"
+        config.write_text(
+            '{"triggers":{"游戏服务":"game"},"nodes":{'
+            '"game":{"type":"menu","items":[{"key":"1","label":"开始","next":"done"}]},'
+            '"done":{"type":"reply","text":"已处理游戏输入"}}}',
+            encoding="utf-8",
+        )
+        bot.guild_excel_flow = GuildExcelFlow(bot.perception, bot._send_text, bot._send_file_to_chat)
+        bot.menu_flow = MenuFlow(
+            MenuConfig(config), MenuHandlerRegistry(), bot._send_text, bot._send_image,
+            bot.global_store.mark_replied,
+        )
+
+        def msg(text, sender, id_):
+            return ChatMessage(
+                text=text, sender=sender, sender_wxid=f"wx_{sender}", sender_type=SenderType.OTHER,
+                chat_name=group, chatroom_id=group_id, message_type="text", create_time=id_, local_id=id_,
+            )
+
+        trigger, help_msg, selection = msg("游戏服务", "甲", 1), msg("Excel帮助", "乙", 2), msg("1", "甲", 3)
+        batches = [[trigger], [help_msg, selection]]
+        bot.perception.perceive.side_effect = [
+            PerceptionResult(group, batch, [], "", is_group=True, chatroom_id=group_id)
+            for batch in batches
+        ]
+        bot.global_store.merge_tick.side_effect = [(Mock(messages=batch), batch) for batch in batches]
+
+        bot.tick()
+        bot.tick()
+
+        sent = [call.args[0] for call in bot.sender.send.call_args_list]
+        assert any("公会 Excel 指令" in text for text in sent)
+        assert "@甲 已处理游戏输入" in sent
+        assert [call.args[1] for call in bot.global_store.mark_replied.call_args_list] == [
+            trigger, help_msg, selection,
+        ]
+        bot.generator.generate.assert_not_called()
+
     def test_study_quiz_uses_group_command_and_delivers_on_empty_tick(self, bot, monkeypatch, tmp_path):
         from src.bot.group_config import GroupConfig
         from src.bot.study_quiz import StudyQuizFlow

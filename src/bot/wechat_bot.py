@@ -949,19 +949,28 @@ class WeChatBot:
                         self.global_store.mark_replied(chat_name, msg, reply)
                         return
 
+            excel_handled = False
             if guild_excel_allowed:
+                remaining = []
                 for msg in to_reply:
                     reply = guild_excel.handle(chat_name, msg)
-                    if reply is not None:
+                    if reply is None:
+                        remaining.append(msg)
+                    else:
                         self.global_store.mark_replied(chat_name, msg, reply)
-                        return
+                        excel_handled = True
+                to_reply = remaining
+                if not to_reply:
+                    return
 
             # 藏宝图指令优先于关键词；每个人在每个群里单独计接下来的 3 张图。
             if self._handle_treasure_flow(chat_name, to_reply, tick_id):
                 return
 
-            # 菜单式指令流：JSON 配置驱动，单会话互斥，未命中普通聊天自动放行。
+            # 菜单式指令流处理本轮剩余消息。
             if self._handle_menu_flow(chat_name, to_reply, tick_id):
+                return
+            if excel_handled:
                 return
 
             all_messages = getattr(state, "messages", [])
