@@ -96,7 +96,7 @@
           "key": "2",
           "aliases": ["刷图", "刷图(指定关卡)", "刷图（指定关卡）"],
           "label": "刷图(指定关卡)",
-          "next": "reply_farm_stage_end"
+          "next": "input_farm_stage"
         },
         {
           "key": "3",
@@ -110,9 +110,21 @@
       "type": "command",
       "handler": "game.guild_report"
     },
-    "reply_farm_stage_end": {
-      "type": "reply",
-      "text": "刷图(指定关卡)功能暂未开放，已结束本次会话。"
+    "input_farm_stage": {
+      "type": "input",
+      "prompt": "请输入 6 分钟关卡编号和刷图次数，用空格隔开，例如「69 2」。不填次数视为清空体力，例如「69」（每次消耗 5 点，剩余不足 5 点停止）。可回复「返回」或「退出」。",
+      "field": "farm_request",
+      "pattern": "[1-9][0-9]{0,9}(?:\\s+[1-9][0-9]{0,9})?",
+      "invalid_reply": "请用空格分隔关卡编号和次数，两项都须为正整数，例如「69 2」。只输入关卡编号会刷完可用体力。",
+      "next": "cmd_farm_stage"
+    },
+    "cmd_farm_stage": {
+      "type": "command",
+      "handler": "game.farm_stage",
+      "on_return": {
+        "retry": "input_farm_stage",
+        "error": "business_menu"
+      }
     },
     "reply_end_session": {
       "type": "reply",

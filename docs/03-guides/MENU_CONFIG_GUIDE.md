@@ -133,6 +133,10 @@
 
 网络登录命令固定使用 `--http` 直连真实线上接口，所有回复均脱敏（不输出 `AccessToken`）。
 
+账号续登和短信登录成功后，Bot 都会调用 `game-login --account <phone> --http`，在业务菜单之前回复角色昵称、等级、公会、战力和当前／最大体力。角色信息暂时取不到时仍可进入业务菜单。若游戏服要求重新验证手机号，Bot 提示重新登录并结束当前会话。
+
+业务菜单第 2 项「刷图」接收「关卡编号 次数」，例如 `69 2`。只填 `69` 时省略 `--runs`，由 CLI 按当前体力除以 5 向下取整。Bot 用 `battle-chapters` 验证关卡后，在后台执行 `batch-combat --account <phone> --http --chapter <id>`，并将完成次数和剩余体力回报到发起会话的聊天。
+
 | `handler` 名称 | 读取的 `state` | 调用的 `EnforceCli` 命令 | 可能的 `outcome` 返回值 | 写入 `state` / 行为说明 |
 | --- | --- | --- | --- | --- |
 | `account.check_status` | `phone` | `status --phone <phone>` | `has_token`：本地已有缓存 Token<br>`need_sms`：无缓存或需手机验证<br>`error`：CLI 缺失或执行异常 | 纯本地只读检查；`error` 时附带错误提示 |
@@ -161,7 +165,7 @@ flowchart TD
     P --> S["command: account.check_status"]
     S -->|has_token| LT["command: account.login_token (--http)"]
     S -->|need_sms| SMS["command: account.send_sms (--http)"]
-    LT -->|logged_in| BM["回复登录成功(含昵称) -> menu: business_menu"]
+    LT -->|logged_in| BM["回复登录结果与游戏角色资料 -> menu: business_menu"]
     LT -->|need_sms| SMS
     LT -->|error| END2["回复失败原因 -> 结束"]
     SMS -->|sent| C["input: input_captcha (state.captcha)"]
@@ -172,7 +176,8 @@ flowchart TD
     LP -->|captcha_invalid| C
     LP -->|rate_limited / error| END6["回复失败原因 -> 结束"]
     BM -->|"1 / 工会魔物信息获取"| GR["command: game.guild_report (--http) -> 结束"]
-    BM -->|"2 / 刷图(指定关卡)"| FEND["reply: reply_farm_stage_end -> 结束"]
+    BM -->|"2 / 刷图(指定关卡)"| FI["输入关卡编号与可选次数"]
+    FI --> FC["校验 6 分钟关卡 -> 后台执行 batch-combat -> 回报结果"]
     BM -->|"3 / 结束会话"| EEND["reply: reply_end_session -> 结束"]
 ```
 

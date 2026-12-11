@@ -857,6 +857,18 @@ class WeChatBot:
                 )
                 study_quiz.poll(chat_name, result.chatroom_id, allowed=study_quiz_allowed)
 
+            menu_flow = getattr(self, "menu_flow", None)
+            if menu_flow is not None:
+                menu_flow.poll(
+                    chat_name,
+                    result.chatroom_id,
+                    allowed=(
+                        self._group_feature_enabled(chat_name, "menu_flow", self._menu_flow_global_enabled())
+                        and (not self.sender.silent_mode or self.sender.in_silent_whitelist(chat_name))
+                        and chat_name not in {_normalize_chat_name(c) for c in self.no_reply_chats}
+                    ),
+                )
+
             if not unreplied:
                 self.logger.log_decision(tick_id, should_reply=False, reason="无未回复消息", latest_text="")
                 self.debug_logger.log_action("none", action_input="", success=False, error="无未回复消息")

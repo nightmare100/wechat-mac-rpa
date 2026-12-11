@@ -61,7 +61,7 @@ class EnforceCliClient:
             return self._explicit_dotnet_bin
         return os.environ.get(DOTNET_BIN_ENV, "").strip() or "dotnet"
 
-    def run(self, args: list[str]) -> EnforceCliResult:
+    def run(self, args: list[str], *, long_running: bool = False) -> EnforceCliResult:
         dll_path = self.dll_path
         if dll_path is None:
             return EnforceCliResult(
@@ -84,7 +84,7 @@ class EnforceCliClient:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=self.timeout,
+                timeout=None if long_running else self.timeout,
             )
         except subprocess.TimeoutExpired:
             _LOG.warning("[EnforceCli] 执行超时: %s", args[:2])
@@ -130,8 +130,20 @@ class EnforceCliClient:
     def login_phone(self, phone: str, captcha: str) -> EnforceCliResult:
         return self.run(["login-phone", "--phone", phone, "--captcha", captcha, "--http"])
 
+    def game_login(self, account: str) -> EnforceCliResult:
+        return self.run(["game-login", "--account", account, "--http"])
+
     def guild_report(self, account: str) -> EnforceCliResult:
         return self.run(["guild-report", "--account", account, "--http"])
+
+    def battle_chapters(self) -> EnforceCliResult:
+        return self.run(["battle-chapters"])
+
+    def batch_combat(self, account: str, chapter: int, runs: int | None) -> EnforceCliResult:
+        args = ["batch-combat", "--account", account, "--http", "--chapter", str(chapter)]
+        if runs is not None:
+            args.extend(["--runs", str(runs)])
+        return self.run(args, long_running=True)
 
 
 def _safe_account_info(payload: dict[str, Any]) -> tuple[str, str]:
@@ -145,6 +157,27 @@ def _safe_account_info(payload: dict[str, Any]) -> tuple[str, str]:
     nick = str(acct.get("NickName") or acct.get("nickName") or "").strip()
     uid = str(acct.get("Uid") or acct.get("uid") or "").strip()
     return (nick, uid)
+
+
+def _farm_result(result: EnforceCliResult, chapter: int) -> str:
+    payload = result.payload
+    if result.returncode == 2 or payload.get("requiresPhoneReauth") is True:
+        return "游戏登录凭证已失效，请重新发送「游戏服务」进行手机验证码登录。"
+    if result.returncode == 0 and payload.get("ok") is True:
+        reply = f"关卡 {chapter} 刷图完成。"
+    elif result.returncode == 3 or payload.get("code") == 132:
+        reply = f"关卡 {chapter} 体力不足，每次需要 5 点。"
+    else:
+        reply = f"关卡 {chapter} 刷图中断。"
+
+    completed, planned = payload.get("completedRuns"), payload.get("plannedRuns")
+    if type(completed) is int and type(planned) is int and planned > 0:
+        reply += f"\n完成 {completed}/{planned} 次。"
+    remaining = payload.get("remainingVitality", payload.get("startVitality"))
+    maximum = payload.get("maxVitality")
+    if type(remaining) is int and type(maximum) is int:
+        reply += f"\n剩余体力 {remaining}/{maximum}。"
+    return reply
 
 
 def _resolve_excel_delivery_policy(group_config, origin_chat: str) -> tuple[int, str, str]:
@@ -184,6 +217,36 @@ def register_account_handlers(
     cli = client or EnforceCliClient()
     excel_outbox = Path(outbox) if outbox is not None else _OUTBOX
 
+    def finish_login(phone: str, payload: dict[str, Any], *, cached: bool = False) -> CommandResult:
+        game = cli.game_login(phone)
+        if game.returncode == 2 or game.payload.get("requiresPhoneReauth") is True:
+            return CommandResult(
+                outcome="need_reauth",
+                reply="游戏登录凭证已失效，请重新发送「游戏服务」进行手机验证码登录。",
+            )
+
+        nick, uid = _safe_account_info(payload)
+        display = f"{nick}（{phone}）" if nick else phone
+        status = "登录成功（本地凭证有效）。" if cached else "登录成功！"
+        profile = game.payload.get("gameSession")
+        if game.returncode == 0 and game.payload.get("ok") is True and isinstance(profile, dict) and profile:
+            power = profile.get("BattlePower")
+            battle_power = f"{power:,}" if type(power) is int else "未知"
+            details = (
+                f"角色昵称：{profile.get('NickName') or '未知'}\n"
+                f"等级：{profile.get('Level', '未知')}\n"
+                f"公会：{profile.get('GuildName') or '无'}\n"
+                f"战力：{battle_power}\n"
+                f"体力：{profile.get('Vitality', '未知')}/{profile.get('MaxVitality', '未知')}"
+            )
+        else:
+            details = "暂未获取到游戏角色信息。"
+        return CommandResult(
+            outcome="logged_in",
+            reply=f"账号 {display} {status}\n{details}",
+            data={"uid": uid, "nick_name": nick, "display_name": nick or phone},
+        )
+
     def check_status(ctx: MenuContext) -> CommandResult:
         phone = str(ctx.state.get("phone", "")).strip()
         if not phone:
@@ -202,13 +265,7 @@ def register_account_handlers(
         res = cli.login_token(phone)
         payload = res.payload
         if res.returncode == 0 and payload.get("ok") is not False:
-            nick, uid = _safe_account_info(payload)
-            display = f"{nick}（{phone}）" if nick else phone
-            return CommandResult(
-                outcome="logged_in",
-                reply=f"账号 {display} 登录成功（本地凭证有效）。",
-                data={"uid": uid, "nick_name": nick, "display_name": nick or phone},
-            )
+            return finish_login(phone, payload, cached=True)
         if res.returncode == 2 and payload.get("requiresPhoneVerification") is True:
             return CommandResult(outcome="need_sms")
         err = payload.get("error") or f"错误码 {payload.get('code', res.returncode)}"
@@ -239,13 +296,7 @@ def register_account_handlers(
                     outcome="need_realname",
                     reply=f"账号 {phone} 尚未完成实名认证，当前暂不提供实名认证服务，本次会话已结束。",
                 )
-            nick, uid = _safe_account_info(payload)
-            display = f"{nick}（{phone}）" if nick else phone
-            return CommandResult(
-                outcome="logged_in",
-                reply=f"账号 {display} 登录成功！",
-                data={"uid": uid, "nick_name": nick, "display_name": nick or phone},
-            )
+            return finish_login(phone, payload)
         if payload.get("code") == 20022:
             return CommandResult(
                 outcome="captcha_invalid",
@@ -258,6 +309,34 @@ def register_account_handlers(
             )
         err = payload.get("error") or f"错误码 {payload.get('code', res.returncode)}"
         return CommandResult(outcome="error", reply=f"登录失败：{err}，本次会话已结束。")
+
+    def farm_stage(ctx: MenuContext) -> CommandResult:
+        phone = str(ctx.state.get("phone", "")).strip()
+        if not phone:
+            return CommandResult(outcome="error", reply="缺少已登录账号，请重新发送「游戏服务」。")
+        values = str(ctx.state.get("farm_request", "")).split()
+        if not 1 <= len(values) <= 2 or any(
+            not value.isascii() or not value.isdecimal() or len(value) > 10 for value in values
+        ):
+            return CommandResult(outcome="retry", reply="请用空格分隔关卡编号和次数，两项都须为正整数。")
+        numbers = [int(value) for value in values]
+        if any(not 0 < number <= 2_147_483_647 for number in numbers):
+            return CommandResult(outcome="retry", reply="请输入有效的正整数关卡编号和次数。")
+        chapter = numbers[0]
+        runs = numbers[1] if len(numbers) == 2 else None
+
+        catalog = cli.battle_chapters()
+        chapters = catalog.payload.get("chapters")
+        if catalog.returncode != 0 or not isinstance(chapters, list) or not chapters:
+            return CommandResult(outcome="error", reply="暂时无法读取 6 分钟关卡列表，请稍后再试。")
+        if not any(isinstance(entry, dict) and entry.get("id") == chapter for entry in chapters):
+            return CommandResult(outcome="retry", reply=f"关卡 {chapter} 不在 6 分钟关卡列表中，请重新输入。")
+
+        mode = f"刷 {runs} 次" if runs is not None else "刷完可用体力"
+        return CommandResult(
+            reply=f"开始刷图，关卡 {chapter}，{mode}。完成后会回复结果。",
+            background=lambda: _farm_result(cli.batch_combat(phone, chapter, runs), chapter),
+        )
 
     def guild_report(ctx: MenuContext) -> CommandResult:
         phone = str(ctx.state.get("phone", "")).strip()
@@ -342,3 +421,4 @@ def register_account_handlers(
     registry.register("account.send_sms", send_sms)
     registry.register("account.login_phone", login_phone)
     registry.register("game.guild_report", guild_report)
+    registry.register("game.farm_stage", farm_stage)

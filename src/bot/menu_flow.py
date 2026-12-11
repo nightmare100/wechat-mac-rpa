@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
@@ -61,6 +62,7 @@ class CommandResult:
     outcome: str = "ok"
     reply: str | None = None
     data: dict[str, Any] | None = None
+    background: Callable[[], str] | None = None
 
 
 @dataclass
@@ -76,6 +78,13 @@ class MenuContext:
     send_text: Callable[[str, str], ActionResult]
     send_image: Callable[[str, Path | str], ActionResult]
     send_file: Callable[[str, Path | str], ActionResult] | None = None
+
+
+@dataclass(frozen=True)
+class _PendingCommand:
+    chat_name: str
+    chatroom_id: str | None
+    future: Future[str]
 
 
 def _normalize_result(raw: Any) -> CommandResult:
@@ -272,6 +281,31 @@ class MenuFlow:
         self.mark_replied = mark_replied
         self._clock = clock
         self._active_session: _Session | None = None
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="menu-command")
+        self._pending_command: _PendingCommand | None = None
+
+    def poll(
+        self, chat_name: str, chatroom_id: str | None, *, allowed: bool,
+    ) -> bool:
+        """Deliver a finished command in the originating conversation, on the Bot thread."""
+        pending = self._pending_command
+        if pending is None or not pending.future.done():
+            return False
+        origin = pending.chatroom_id or _normalize_chat_name(pending.chat_name)
+        if (chatroom_id or _normalize_chat_name(chat_name)) != origin:
+            return False
+        if not allowed:
+            self._pending_command = None
+            return False
+        try:
+            reply = pending.future.result()
+        except Exception:
+            _LOG.exception("菜单后台命令执行失败")
+            reply = "后台命令执行失败，请稍后再试。"
+        if not self._deliver_text(pending.chat_name, reply):
+            return False
+        self._pending_command = None
+        return True
 
     def _expire_if_needed(self, now: float) -> None:
         if self._active_session is not None and now > self._active_session.expires_at:
@@ -297,6 +331,13 @@ class MenuFlow:
             # 1) 入口触发词匹配：若已有未结束会话，则拒绝开启新会话并保持原会话不变
             trigger_target = snapshot.triggers.get(body)
             if trigger_target is not None:
+                if self._pending_command is not None:
+                    reply = "当前游戏任务还未结束，请等待结果。"
+                    if not self._deliver_text(chat_name, reply):
+                        return True
+                    self.mark_replied(chat_name, message, reply)
+                    handled = True
+                    continue
                 if self._active_session is not None:
                     if not self._deliver_text(chat_name, settings.busy_reply):
                         return True
@@ -477,6 +518,13 @@ class MenuFlow:
                 if result.reply:
                     if not self._send_and_record(chat_name, result.reply, replies):
                         return False
+
+                if result.background is not None:
+                    self._pending_command = _PendingCommand(
+                        chat_name, message.chatroom_id, self._worker.submit(result.background),
+                    )
+                    self._active_session = None
+                    break
 
                 on_return = node.get("on_return") or {}
                 next_target = None
