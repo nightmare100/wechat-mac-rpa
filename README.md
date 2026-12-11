@@ -584,6 +584,8 @@ FIXED_FLOW_KEYWORDS=["钓鱼", "符文", "公会"]
 
 在 `.env` 设置 `ENABLE_GUILD_MONSTER_EXCEL=1`，用 TraceMemo 模式重启 Bot。启动环境需要能运行已登录的 `codex` CLI，并安装本机技能 `~/.agents/skills/guild-monster-excel` 和 Python 依赖 `openpyxl`。仅在允许发送的监听群开启此功能。开启后，该群成员可通过指令将群内截图交给 Codex 识别。
 
+在已启用功能的群里发送 `Excel帮助`，Bot 会回复识图整理、修改数据、汇总本群 Excel 和按日期汇总的指令示例。
+
 先在群内发战力和今日魔物得分截图，然后在 10 分钟内发送：
 
 ```text

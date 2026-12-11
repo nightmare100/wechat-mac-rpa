@@ -14,6 +14,28 @@ def message(**fields):
     return replace(base, **fields)
 
 
+def test_excel_help_replies_with_valid_examples_without_queueing_work(tmp_path):
+    from src.bot.guild_excel import GuildExcelFlow, parse_edit_command, parse_merge_command
+
+    send_text, send_file, export = Mock(), Mock(), Mock()
+    flow = GuildExcelFlow(Mock(), send_text, send_file, worker=export, outbox=tmp_path / "outbox")
+    try:
+        reply = flow.handle("群", message(text="Excel帮助", message_type="text"))
+        assert reply is not None
+        lines = reply.splitlines()
+        assert any(parse_command(line) for line in lines)
+        assert any(parse_edit_command(line) for line in lines)
+        merges = [request for line in lines if (request := parse_merge_command(line)) is not None]
+        assert any(request.start_date is None for request in merges)
+        assert any(request.start_date is not None for request in merges)
+        send_text.assert_called_once_with("群", reply)
+        assert not flow.jobs
+        export.assert_not_called()
+        send_file.assert_not_called()
+    finally:
+        flow.executor.shutdown()
+
+
 def test_command_is_exact_and_disallows_paths():
     req = parse_command("请读取小明的图片，工作表：11月21日，最终输出：战报")
     assert req.filename == "战报.xlsx"

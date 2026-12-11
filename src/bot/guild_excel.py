@@ -80,6 +80,21 @@ _SHEET_ALIASES = {"1队": "一队", "2队": "二队", "3队": "三队"}
 _CODEX_TIMEOUT_SECONDS = 300
 _IMAGE_EXTENSIONS = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
 _IMAGE_SEND_HINT = "提示：请不要折叠发送图片，并且发送图片后等待 30 秒左右再发送指令。"
+_EXCEL_HELP = (
+    "【公会 Excel 指令】\n\n"
+    "1. 识图整理\n"
+    "请读取小明的图片，工作表:一队，最终输出:12-11.xlsx\n"
+    f"先发战力和魔物得分截图，再发指令。请用发图者的完整群昵称，默认读取指令前 {_WINDOW_MINUTES} 分钟，"
+    f"最多 {_MAX_IMAGES} 张。可在末尾加「，时间:30分钟」。\n\n"
+    "2. 修改数据\n"
+    "请修改12-11.xlsx，工作表:一队，把小明的魔物得分改为861.39b\n"
+    "也可修改战力，或把数值改为清空。\n\n"
+    "3. 汇总本群 Excel\n"
+    "请汇总公会情报\n\n"
+    "4. 按日期汇总\n"
+    "请汇总12-01至12-11的公会魔物情报，最终输出:12月战报.xlsx\n"
+    "汇总时可省略输出文件名。"
+)
 
 
 class GuildExcelError(RuntimeError):
@@ -1000,6 +1015,9 @@ class GuildExcelFlow:
     def handle(self, chat_name, message):
         if message.sender_type != SenderType.OTHER or message.message_type != "text":
             return None
+        if (message.text or "").strip() == "Excel帮助":
+            self.send_text(chat_name, _EXCEL_HELP)
+            return _EXCEL_HELP
         try:
             request = parse_command(message.text)
             edit_request = None if request is not None else parse_edit_command(message.text)
