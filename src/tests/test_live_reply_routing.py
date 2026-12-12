@@ -4,6 +4,8 @@ import json
 import os
 import time
 from collections import Counter
+from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import pytest
 
@@ -98,6 +100,28 @@ def test_live_multiple_group_mentions(generator, caplog, second_name):
     result = _check_turn(generator, caplog, "同批两个成员明确 @", batch, [1, 2], history=history)
     assert "青竹" in result[1] and "白露" not in result[1]
     assert "白露" in result[2] and "青竹" not in result[2]
+
+
+@pytest.mark.parametrize("same_name_in_history", [False, True], ids=["same_batch", "history"])
+def test_live_same_name_members_do_not_share_a_profile_address(generator, caplog, same_name_in_history):
+    memory = Mock()
+    memory.get_group_memory.return_value = ""
+    memory.get_user_address.return_value = "小松"
+    memory.get_user_brief.return_value = "大家叫他小松，最近在排队。"
+    generator.memory_engine = memory
+    generator.chime_in_last[_GROUP] = time.time()
+    other = _message("我刚上线", "松果", "wx_a")
+    target = _message("@团团 我排了一晚上还是没进去", "松果", "wx_b")
+    batch, history, ref = ([target], [other], 1) if same_name_in_history else ([other, target], [], 2)
+
+    result = _check_turn(generator, caplog, "同名成员安慰场景", batch, [ref], history=history)
+
+    prompt = ElementTree.fromstring(generator.last_user_prompt)
+    assert prompt.find("./session/warm_reply_name") is None
+    assert prompt.find("./context/participant_memory") is None
+    assert "小松" not in result[ref]
+    memory.get_user_address.assert_not_called()
+    memory.get_user_brief.assert_not_called()
 
 
 def test_live_same_member_addresses_bot_then_someone_else(generator, caplog):
@@ -213,7 +237,8 @@ def test_live_self_refine_audits_group_reply(generator, caplog):
     assert generator.last_feedback_decision in {"pass", "fail"}, "DeepSeek 没有返回有效审计结论"
 
 
-def test_live_iterate_preserves_the_reply_message_number(generator, caplog, monkeypatch):
+@pytest.mark.parametrize("corrupt_number", [False, True], ids=["as_generated", "changed_number"])
+def test_live_iterate_preserves_the_reply_message_number(generator, caplog, monkeypatch, corrupt_number):
     generator.enable_self_refine = True
     generator.chime_in_last[_GROUP] = time.time()
     history = [_message("今晚敲定了，集合点叫青竹。", "组织者", "wx_host")]
@@ -229,9 +254,26 @@ def test_live_iterate_preserves_the_reply_message_number(generator, caplog, monk
 
     # 固定审计意见，确保每次运行都会进入真实的 DeepSeek 改写请求。
     monkeypatch.setattr(generator, "_self_refine", require_revision)
+    if corrupt_number:
+        real_iterate = generator._iterate
+
+        def change_revision_number(*args, **kwargs):
+            texts, messages, raw = real_iterate(*args, **kwargs)
+            assert texts, "DeepSeek 没有产出可注入错误编号的改写"
+            payload = generator._extract_json(raw)
+            payload["reply_to"] = [2] * len(payload["replies"])
+            raw = json.dumps(payload, ensure_ascii=False)
+            generator.last_iterate_raw = raw
+            return texts, messages, raw
+
+        monkeypatch.setattr(generator, "_iterate", change_revision_number)
     replies = generator.generate(batch, [*history, *batch], is_group=True)
-    _assert_targets(generator, caplog, "改写前的草稿", batch, [1])
+    draft = _assert_targets(generator, caplog, "改写前的草稿", batch, [1])
     assert generator.last_iterate_count == 1, "未执行回复改写"
-    result = _assert_targets(generator, caplog, "改写后的回复", batch, [1], raw=generator.last_iterate_raw)
-    _assert_deliverable(generator, replies, batch, result)
+    if corrupt_number:
+        _assert_targets(generator, caplog, "注入错误编号的真实改写", batch, [2], raw=generator.last_iterate_raw)
+        assert replies[0] == draft[1].removeprefix("@松果").strip()
+    else:
+        _assert_targets(generator, caplog, "改写后的回复", batch, [1], raw=generator.last_iterate_raw)
+    _assert_deliverable(generator, replies, batch, [1])
     assert "青竹" in replies[0]

@@ -170,6 +170,27 @@ class TestReplyGenerator:
         assert gen.generate([message], [message], is_group=True) == ["一直排着也太磨人了"]
         assert len(model.routing_prompts) == calls
 
+    def test_same_display_name_with_different_wxids_hides_personal_memory(self, monkeypatch):
+        monkeypatch.setattr("src.reply.generator.AT_KEEP_RATE", 0)
+        memory = Mock()
+        memory.get_group_memory.return_value = ""
+        memory.get_user_address.return_value = "小松"
+        memory.get_user_brief.return_value = "近况：大家叫他小松，最近在排队。"
+        model = Mock(last_thinking="")
+        generator = ReplyGenerator(llm_client=model, memory_engine=memory, tool_registry=_TEST_TOOL_REGISTRY)
+        generator.enable_skills = generator.enable_react_tools = generator.enable_self_refine = False
+        original = ChatMessage("我也在排队", "松果", SenderType.OTHER, "测试群", sender_wxid="wx_a")
+        target = ChatMessage("排了一晚上", "松果", SenderType.OTHER, "测试群", is_at_me=True, sender_wxid="wx_b")
+        for batch, ref in (([original, target], 2), ([target], 1)):
+            model.chat.return_value = json.dumps({"replies": ["排好久真磨人"], "reply_to": [ref]})
+            assert generator.generate(batch, [original, target], is_group=True) == ["排好久真磨人"]
+            root = ET.fromstring(generator.last_user_prompt)
+            assert root.find("./session/warm_reply_name") is None
+            assert root.find("./context/participant_memory") is None
+            assert generator.last_reply_source_messages == [target]
+        memory.get_user_address.assert_not_called()
+        memory.get_user_brief.assert_not_called()
+
     def test_self_history_is_interleaved_and_also_forbidden_after_unread(self):
         gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)
         other = ChatMessage(

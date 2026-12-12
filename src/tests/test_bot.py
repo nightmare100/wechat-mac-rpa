@@ -3,16 +3,21 @@
 
 import json
 import os
+import time
+from dataclasses import replace
 from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import pytest
 
 from src.action.login_recovery import LoginRecoveryResult, LoginRecoveryStatus
+from src.bot.group_config import GroupConfig
 from src.bot.wechat_bot import WeChatBot
 from src.capture.window_capture import WeChatNotReadyError
 from src.layout.profile import PROFILE_WECHAT_MAC_1760X1280
 from src.models.base import ActionResult, ChatListItem, ChatMessage, PerceptionResult, Rect, SenderType
 from src.reply.generator import ReplyGenerator
+from src.reply.sticker_policy import DEFAULTS as STICKER_DEFAULTS, StickerPolicy
 from src.session.global_store import ChatState, GlobalStore
 
 
@@ -35,6 +40,7 @@ def _configure_group_reply_simulation(bot, monkeypatch, model, batch):
     bot.policy = Mock()
     bot.policy.should_reply.return_value = True
     bot.relationship_engine = Mock()
+    bot.relationship_engine.record_replies.return_value = {}
     bot.sender = Mock(silent_mode=False)
     bot.sender.send.return_value = ActionResult(success=True)
     bot.perception.perceive.return_value = PerceptionResult(group, batch, [], "", is_group=True)
@@ -45,6 +51,33 @@ def _configure_group_reply_simulation(bot, monkeypatch, model, batch):
     store.mark_replied.side_effect = lambda *args: GlobalStore.mark_replied(store, *args)
     store.merge_tick.side_effect = lambda *args, **kwargs: (state, [m for m in batch if not m.replied])
     return state
+
+
+def _configure_group_sticker_simulation(bot, tmp_path):
+    root = tmp_path / "stickers"
+    image = root / "安慰" / "fixture.png"
+    image.parent.mkdir(parents=True)
+    image.touch()
+    bot.sticker_reply_config = replace(STICKER_DEFAULTS, stickers_dir=root, dry_run=False, replace_probability=1)
+    bot.sticker_policy = StickerPolicy(bot.sticker_reply_config, rng=lambda: 0)
+    bot.generator.sticker_prompt = "表情标签：{{STICKER_TAGS}}"
+    bot.generator.sticker_tags_provider = bot.sticker_policy.available_tags
+    bot._send_image = Mock(return_value=ActionResult(True))
+
+
+def _configure_live_deepseek(monkeypatch):
+    from src.tests.test_live_reply_addressing import _MODEL_SETTINGS, _load_live_env
+    from src.utils.qwen_client import QwenClient
+
+    _load_live_env(monkeypatch, _MODEL_SETTINGS)
+    for key, value in {
+        "BOT_NAME": "团团", "BOT_AT_KEYWORD": "团团", "BUDDY_NAME": "阿序", "BUDDY_MATCH": "阿序",
+        "ENABLE_PERSONA_FEW_SHOTS": "0", "ENABLE_FACT_CHECK": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+    client = QwenClient()
+    assert "deepseek" in client.model.lower(), "请通过 LLM_MODEL 选择 DeepSeek 模型"
+    return client
 
 
 class TestWeChatBot:
@@ -482,6 +515,171 @@ class TestWeChatBot:
         assert msg.replied and msg.reply_text == "第一条 | 第二条"
         assert not bot._group_reply_retries
 
+    def test_sender_can_cancel_a_pending_part_during_send_backoff(self, bot, monkeypatch):
+        monkeypatch.setenv("BOT_NAME", "团团")
+        group = "测试群"
+        source = ChatMessage("讲一下", "甲", SenderType.OTHER, group, is_at_me=True, sender_wxid="wx_a")
+        cancellation = ChatMessage("@团团 刚才那个问题不用回了", "甲", SenderType.OTHER, group, sender_wxid="wx_a")
+        batch = [source]
+        model = Mock()
+        model.chat.return_value = '{"replies":["第一条","第二条"],"reply_to":[1,1]}'
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, batch)
+        bot.sender.send.side_effect = [ActionResult(True), ActionResult(False)]
+        bot.tick()
+        assert bot._in_send_backoff(group)
+
+        batch.append(cancellation)
+        state.messages.append(cancellation)
+        bot.tick()
+
+        assert [call.args[0] for call in bot.sender.send.call_args_list] == ["第一条", "第二条"]
+        assert source.replied and source.reply_text == "第一条"
+        assert cancellation.replied and not cancellation.reply_text
+        assert not bot._group_reply_retries and not bot._in_send_backoff(group)
+        assert model.chat.call_count == 1
+
+    @pytest.mark.parametrize(("speaker_id", "text"), [
+        ("wx_b", "@团团 刚才那个问题不用回了"),
+        ("wx_a", "@会长 不用回了"),
+        ("wx_a", "@团团那条 不用回了"),
+        ("wx_a", "@团团 不用回了是什么意思？"),
+    ], ids=["same_name_other_member", "addresses_someone_else", "bot_name_prefix", "asks_about_phrase"])
+    def test_unrelated_cancellation_does_not_stop_group_retry(self, bot, monkeypatch, speaker_id, text):
+        monkeypatch.setenv("BOT_NAME", "团团")
+        group = "测试群"
+        source = ChatMessage("在吗", "甲", SenderType.OTHER, group, is_at_me=True, sender_wxid="wx_a")
+        batch = [source]
+        model = Mock()
+        model.chat.return_value = '{"replies":["在呀"],"reply_to":[1]}'
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, batch)
+        bot.sender.send.side_effect = [ActionResult(False), ActionResult(True)]
+        bot.tick()
+
+        message = ChatMessage(text, "甲", SenderType.OTHER, group, sender_wxid=speaker_id)
+        batch.append(message)
+        state.messages.append(message)
+        bot._chat_send_backoff_until[group] = 0
+        bot.tick()
+
+        assert source.replied and source.reply_text == "在呀"
+        assert not message.replied
+
+    @pytest.mark.parametrize("text", ["算了，这条不用回了", "别再回我了"])
+    def test_cancellation_quoting_a_pending_message_only_cancels_that_message(self, bot, monkeypatch, text):
+        group = "测试群"
+        older = ChatMessage("集合地点？", "甲", SenderType.OTHER, group, is_at_me=True, sender_wxid="wx_a")
+        newer = ChatMessage("集合时间？", "甲", SenderType.OTHER, group, is_at_me=True, sender_wxid="wx_a")
+        batch = [older, newer]
+        model = Mock()
+        model.chat.return_value = '{"replies":["青竹","九点"],"reply_to":[1,2]}'
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, batch)
+        bot.sender.send.side_effect = [ActionResult(False), ActionResult(True)]
+        bot.tick()
+
+        cancellation = ChatMessage(
+            text, "甲", SenderType.OTHER, group, sender_wxid="wx_a", quoted_text="甲：集合地点？",
+        )
+        batch.append(cancellation)
+        state.messages.append(cancellation)
+        bot._chat_send_backoff_until[group] = 0
+        bot.tick()
+
+        assert [call.args[0] for call in bot.sender.send.call_args_list] == ["青竹", "九点"]
+        assert older.replied and not older.reply_text
+        assert newer.replied and newer.reply_text == "九点"
+        assert cancellation.replied
+
+    def test_cancellation_before_generation_leaves_later_requests_eligible(self, bot, monkeypatch):
+        monkeypatch.setenv("BOT_NAME", "团团")
+        monkeypatch.setenv("BOT_AT_KEYWORD", "团团")
+        older = ChatMessage("@团团 集合地点？", "甲", SenderType.OTHER, "测试群", sender_wxid="wx_a")
+        cancellation = replace(older, text="@团团 刚才那个不用回了")
+        newer = replace(older, text="@团团 集合时间？")
+        model = Mock()
+        model.chat.return_value = '{"replies":["九点"],"reply_to":[1]}'
+        _configure_group_reply_simulation(bot, monkeypatch, model, [older, cancellation, newer])
+
+        bot.tick()
+
+        assert older.replied and not older.reply_text
+        assert cancellation.replied and not cancellation.reply_text
+        assert newer.replied and newer.reply_text == "九点"
+        bot.sender.send.assert_called_once_with("九点", chat_name="测试群")
+
+    @pytest.mark.parametrize("live", [
+        False,
+        pytest.param(True, marks=pytest.mark.skipif(
+            os.environ.get("RUN_LIVE_REPLY_TEST") != "1", reason="requires explicit live model run",
+        )),
+    ], ids=["stub", "deepseek"])
+    @pytest.mark.parametrize("cancel_all", [True, False], ids=["all_pending", "latest_unqueued"])
+    def test_group_reply_cancellation_scope(self, bot, monkeypatch, caplog, live, cancel_all):
+        from src.tests.test_live_reply_addressing import _check_model_response
+
+        monkeypatch.setenv("BOT_NAME", "团团")
+        monkeypatch.setenv("BOT_AT_KEYWORD", "团团")
+        group = "模拟群"
+        older = ChatMessage("@团团 在吗？回我一句就好", "甲", SenderType.OTHER, group, sender_wxid="wx_a")
+        second = replace(older, text="@团团 集合在哪？")
+        other_member = replace(older, text="@团团 集合几点？", sender="乙", sender_wxid="wx_b")
+        batch = [older]
+
+        client = _configure_live_deepseek(monkeypatch) if live else Mock()
+        chat = client.chat
+        if not live:
+            chat.return_value = '{"replies":["在呀"],"reply_to":[1]}'
+
+        model_spy = Mock(wraps=chat)
+        monkeypatch.setattr(client, "chat", model_spy)
+        state = _configure_group_reply_simulation(bot, monkeypatch, client, batch)
+        bot.sender.send.side_effect = [ActionResult(False, error="模拟发送失败"), ActionResult(True)]
+        bot.tick()
+        if live:
+            _check_model_response(bot.generator, caplog, "取消范围")
+        initial_model_calls = model_spy.call_count
+        assert initial_model_calls >= 1
+
+        attempted = bot.sender.send.call_args.args[0]
+        retry = bot._group_reply_retries[(group, None)]
+        assert retry.pending and all(item.source is older for item in retry.pending)
+        assert bot._in_send_backoff(group)
+        expected_texts = ["九点"] if cancel_all else [item.text for item in retry.pending]
+        if cancel_all:
+            # 保留真实草稿，追加两条已排队的模拟正文，固定同一成员和其他成员的队列结构。
+            batch.extend([second, other_member])
+            state.messages.extend([second, other_member])
+            retry.pending.extend([
+                replace(retry.pending[0], text="青竹", source=second),
+                replace(retry.pending[0], text="九点", source=other_member),
+            ])
+        text = "别再回我了" if cancel_all else "@团团 刚才那个不用回了"
+        cancellation = replace(older, text=text)
+        unqueued = replace(older, text="@团团 集合要带什么？") if cancel_all else second
+        incoming = [unqueued, cancellation]
+        batch.extend(incoming)
+        state.messages.extend(incoming)
+        bot.tick()
+
+        assert second.replied and not second.reply_text
+        assert unqueued.replied and not unqueued.reply_text
+        assert cancellation.replied and not cancellation.reply_text
+        expected_source = other_member if cancel_all else older
+        assert retry.pending and all(item.source is expected_source for item in retry.pending)
+        bot.sender.send.assert_called_once_with(attempted, chat_name=group)
+        if cancel_all:
+            assert older.replied and not older.reply_text
+
+        bot.sender.send.side_effect = None
+        bot._chat_send_backoff_until[group] = 0
+        bot.tick()
+
+        assert [call.args[0] for call in bot.sender.send.call_args_list] == [attempted, *expected_texts]
+        assert expected_source.replied and expected_source.reply_text == " | ".join(expected_texts)
+        assert not bot._group_reply_retries
+        assert model_spy.call_count == initial_model_calls
+        if live:
+            print(f"{client.model} | {text} | 保留补发：{expected_source.reply_text}")
+
     @pytest.mark.parametrize("first_number", [1, 99])
     def test_invalid_reply_number_preserves_explicit_mentions(self, bot, monkeypatch, first_number):
         monkeypatch.setenv("BOT_AT_KEYWORD", "囡囡")
@@ -503,21 +701,114 @@ class TestWeChatBot:
         assert 'handled="true"' not in bot.generator.last_user_prompt
         assert second.replied and second.reply_text == "可以"
 
-    @pytest.mark.skipif(os.environ.get("RUN_LIVE_REPLY_TEST") != "1", reason="requires explicit live model run")
-    @pytest.mark.parametrize("scenario", ["send_failure", "invalid_number"])
-    def test_live_group_reply_delivery(self, bot, monkeypatch, caplog, scenario):
-        from src.tests.test_live_reply_addressing import _MODEL_SETTINGS, _check_model_response, _load_live_env
-        from src.utils.qwen_client import QwenClient
+    def test_partial_model_answer_keeps_the_other_same_name_mention(self, bot, monkeypatch):
+        group = "测试群"
+        first = ChatMessage("集合点叫什么？", "松果", SenderType.OTHER, group, is_at_me=True, sender_wxid="wx_a")
+        second = ChatMessage("房间口令是什么？", "松果", SenderType.OTHER, group, is_at_me=True, sender_wxid="wx_b")
+        model = Mock()
+        model.chat.side_effect = [
+            '{"replies":["@松果 青竹呀 口令是白露"],"reply_to":[2]}',
+            '{"replies":["@松果 青竹呀"],"reply_to":[1]}',
+        ]
+        _configure_group_reply_simulation(bot, monkeypatch, model, [first, second])
 
-        _load_live_env(monkeypatch, _MODEL_SETTINGS)
+        bot.tick()
+
+        messages = ElementTree.fromstring(bot.generator.last_user_prompt).findall("./unread/message")
+        assert [m.get("member") for m in messages] == ["1", "2"]
+        assert bot.generator.last_unanswered_requests == [first]
+        assert not first.replied and second.reply_text == "青竹呀 口令是白露"
+
+        bot.tick()
+
+        assert first.replied and first.reply_text == "青竹呀"
+
+    def test_partial_model_answer_keeps_unanswered_quote_of_bot(self, bot, monkeypatch):
         monkeypatch.setenv("BOT_NAME", "团团")
-        monkeypatch.setenv("BOT_AT_KEYWORD", "团团")
-        monkeypatch.setenv("BUDDY_NAME", "阿序")
-        monkeypatch.setenv("BUDDY_MATCH", "阿序")
-        monkeypatch.setenv("ENABLE_PERSONA_FEW_SHOTS", "0")
-        monkeypatch.setenv("ENABLE_FACT_CHECK", "0")
-        client = QwenClient()
-        assert "deepseek" in client.model.lower(), "请通过 LLM_MODEL 选择 DeepSeek 模型"
+        group = "测试群"
+        first = ChatMessage("集合点在哪？", "甲", SenderType.OTHER, group, is_at_me=True, create_time=100)
+        quote = ChatMessage("你刚说的几点？", "乙", SenderType.OTHER, group, create_time=101, quoted_text="团团：九点集合。")
+        model = Mock()
+        model.chat.side_effect = [
+            '{"replies":["青竹"],"reply_to":[1]}',
+            '{"replies":["九点"],"reply_to":[1]}',
+        ]
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, [first, quote])
+
+        bot.tick()
+
+        assert first.replied and not quote.replied
+        assert bot.generator.last_unanswered_requests == [quote]
+        state.messages.extend(state.pending_self_messages)
+
+        bot.tick()
+
+        unread = ElementTree.fromstring(bot.generator.last_user_prompt).find("./unread/message")
+        assert unread.get("reply_route") == "direct" and unread.get("handled") == "false"
+        assert quote.replied and quote.reply_text == "九点"
+
+    def test_failed_image_enrichment_keeps_unanswered_mention(self, bot, monkeypatch):
+        group = "测试群"
+        direct = ChatMessage("集合点在哪？", "松果", SenderType.OTHER, group, is_at_me=True)
+        image = ChatMessage("[图片]", "纸条", SenderType.OTHER, group, message_type="image", media_url="/fixture/b.png")
+        model = Mock()
+        model.chat.return_value = '{"replies":["@纸条 看着真厉害"],"reply_to":[2]}'
+        _configure_group_reply_simulation(bot, monkeypatch, model, [direct, image])
+        bot._enrich_chime_in_images = Mock(return_value=0)
+
+        bot.tick()
+
+        bot._enrich_chime_in_images.assert_called_once()
+        bot.sender.send.assert_not_called()
+        assert bot.generator.last_unanswered_requests == [direct]
+        assert not direct.replied
+
+    @pytest.mark.parametrize("chime", [False, True], ids=["direct", "chime"])
+    def test_group_retry_rechecks_group_switch(self, bot, monkeypatch, tmp_path, chime):
+        group = "测试群"
+        msg = ChatMessage("在吗" if not chime else "终于出货啦", "甲", SenderType.OTHER, group, is_at_me=not chime)
+        model = Mock()
+        model.chat.return_value = '{"replies":["在呀"],"reply_to":[1]}'
+        _configure_group_reply_simulation(bot, monkeypatch, model, [msg])
+        config_path = tmp_path / "group.json"
+        bot.group_config = bot.generator.group_config = GroupConfig(config_path)
+        bot.sender.send.side_effect = [ActionResult(False), ActionResult(True)]
+
+        bot.tick()
+
+        setting = "chime_in" if chime else "direct_group_reply"
+        config_path.write_text(json.dumps({"groups": {group: {setting: False}}}), encoding="utf-8")
+        bot._chat_send_backoff_until[group] = 0
+        bot.tick()
+
+        bot.sender.send.assert_called_once_with("在呀", chat_name=group)
+        assert msg.replied and not msg.reply_text
+        assert not bot._group_reply_retries and not bot._chat_send_failures
+
+    def test_filtered_chime_in_does_not_replace_a_direct_reply_with_its_sticker(self, bot, monkeypatch, tmp_path):
+        group = "测试群"
+        question = ChatMessage("集合点叫什么？", "甲", SenderType.OTHER, group, is_at_me=True)
+        aside = ChatMessage("十连全歪了", "乙", SenderType.OTHER, group)
+        model = Mock()
+        model.chat.return_value = (
+            '{"replies":["@甲 青竹","@乙 抱抱"],"reply_to":[1,2],"sticker":{"tag":"安慰","mode":"replace"}}'
+        )
+        _configure_group_reply_simulation(bot, monkeypatch, model, [question, aside])
+        _configure_group_sticker_simulation(bot, tmp_path)
+        bot.generator.chime_in_last[group] = time.time()
+
+        bot.tick()
+
+        bot._send_image.assert_not_called()
+        bot.sender.send.assert_called_once_with("青竹", chat_name=group)
+        assert question.reply_text == "青竹"
+
+    @pytest.mark.skipif(os.environ.get("RUN_LIVE_REPLY_TEST") != "1", reason="requires explicit live model run")
+    @pytest.mark.parametrize("scenario", ["send_failure", "invalid_number", "switch_off_between_attempts", "cancelled"])
+    def test_live_group_reply_delivery(self, bot, monkeypatch, caplog, tmp_path, scenario):
+        from src.tests.test_live_reply_addressing import _check_model_response
+
+        client = _configure_live_deepseek(monkeypatch)
         real_chat = client.chat
         model_outputs = []
 
@@ -534,24 +825,51 @@ class TestWeChatBot:
         model_spy = Mock(side_effect=chat)
         monkeypatch.setattr(client, "chat", model_spy)
         group = "模拟群"
-        msg = ChatMessage("@团团 在吗？回我一句就好", "测试成员甲", SenderType.OTHER, group, is_at_me=True)
-        _configure_group_reply_simulation(bot, monkeypatch, client, [msg])
-        if scenario == "send_failure":
+        msg = ChatMessage(
+            "@团团 在吗？回我一句就好", "测试成员甲", SenderType.OTHER, group, is_at_me=True, sender_wxid="wx_a",
+        )
+        batch = [msg]
+        state = _configure_group_reply_simulation(bot, monkeypatch, client, batch)
+        retrying = scenario != "invalid_number"
+        if retrying:
             bot.sender.send.side_effect = [ActionResult(False, error="模拟发送失败")]
 
         bot.tick()
         _check_model_response(bot.generator, caplog, scenario)
         assert model_outputs, "DeepSeek 没有生成非空的回复"
         assert not msg.replied
-        if scenario == "send_failure":
+        if retrying:
             attempted = bot.sender.send.call_args.args[0]
             pending = bot._group_reply_retries[(group, None)].pending
             expected = [item.text for item in pending]
             assert expected[0] == attempted
             bot.sender.send.side_effect = None
-            bot._chat_send_backoff_until[group] = 0
+            if scenario != "cancelled":
+                bot._chat_send_backoff_until[group] = 0
         else:
             bot.sender.send.assert_not_called()
+
+        if scenario == "switch_off_between_attempts":
+            config_path = tmp_path / "group.json"
+            config_path.write_text(json.dumps({"groups": {group: {"direct_group_reply": False}}}), encoding="utf-8")
+            bot.generator.group_config = GroupConfig(config_path)
+            bot.tick()
+            bot.sender.send.assert_called_once_with(attempted, chat_name=group)
+            assert model_spy.call_count == 1
+            assert msg.replied and not msg.reply_text and not bot._group_reply_retries
+            return
+        if scenario == "cancelled":
+            assert bot._in_send_backoff(group)
+            cancellation = replace(msg, text="@团团 刚才那个问题不用回了")
+            batch.append(cancellation)
+            state.messages.append(cancellation)
+            bot.tick()
+            bot.sender.send.assert_called_once_with(attempted, chat_name=group)
+            assert model_spy.call_count == 1
+            assert msg.replied and cancellation.replied and not msg.reply_text
+            assert not bot._group_reply_retries
+            print(f"{client.model} | 模拟发送失败后按发起人请求取消：{attempted}")
+            return
 
         bot.tick()
         assert msg.replied and msg.reply_text
@@ -564,6 +882,70 @@ class TestWeChatBot:
             assert len(model_outputs) == 2
             assert bot.sender.send.call_count >= 1
         print(f"{client.model} | {scenario} | {msg.reply_text}")
+
+    @pytest.mark.skipif(os.environ.get("RUN_LIVE_REPLY_TEST") != "1", reason="requires explicit live model run")
+    @pytest.mark.parametrize("scenario", ["omitted_mention", "omitted_quote", "filtered_sticker", "failed_image_enrichment"])
+    def test_live_group_partial_candidate_routes(self, bot, monkeypatch, caplog, tmp_path, scenario):
+        from src.tests.test_live_reply_addressing import _check_model_response
+
+        client = _configure_live_deepseek(monkeypatch)
+        real_chat = client.chat
+        partial_sent = False
+
+        def partial_response(*args, **kwargs):
+            nonlocal partial_sent
+            raw = real_chat(*args, **kwargs)
+            payload = ReplyGenerator._extract_json(raw)
+            if partial_sent or not payload or not payload.get("replies"):
+                return raw
+            partial_sent = True
+            # Retain a genuine model answer. Force the omitted or invalid second branch.
+            partial = {"replies": [payload["replies"][0]], "reply_to": [1]}
+            if scenario == "filtered_sticker":
+                partial["replies"].append("抱抱")
+                partial["reply_to"].append(99)
+                partial["sticker"] = {"tag": "安慰", "mode": "replace"}
+            elif scenario == "failed_image_enrichment":
+                partial["reply_to"] = [2]
+            return json.dumps(partial, ensure_ascii=False)
+
+        monkeypatch.setattr(client, "chat", partial_response)
+        group = "模拟群"
+        first = ChatMessage("@团团 在吗？", "松果", SenderType.OTHER, group, is_at_me=True, sender_wxid="wx_a")
+        second = ChatMessage("@团团 你困不困？", "松果", SenderType.OTHER, group, is_at_me=True, sender_wxid="wx_b")
+        if scenario == "failed_image_enrichment":
+            second = replace(second, text="[图片]", is_at_me=False, message_type="image", media_url="/fixture/b.png")
+        elif scenario == "omitted_quote":
+            second = replace(second, text="你刚刚说几点？", is_at_me=False, quoted_text="团团：九点集合。")
+        state = _configure_group_reply_simulation(bot, monkeypatch, client, [first, second])
+        if scenario == "omitted_quote":
+            state.messages[:0] = [
+                ChatMessage("确认好了，九点集合。", "组织者", SenderType.OTHER, group),
+                ChatMessage("九点集合。", "自己", SenderType.SELF, group),
+            ]
+        _configure_group_sticker_simulation(bot, tmp_path)
+        bot._enrich_chime_in_images = Mock(return_value=0)
+
+        bot.tick()
+        _check_model_response(bot.generator, caplog, scenario)
+
+        bot._send_image.assert_not_called()
+        if scenario == "failed_image_enrichment":
+            bot._enrich_chime_in_images.assert_called_once()
+            bot.sender.send.assert_not_called()
+            assert not first.replied
+            return
+        assert first.replied and first.reply_text
+        bot.sender.send.assert_called_once_with(first.reply_text, chat_name=group)
+        assert not second.replied
+        print(f"{client.model} | 首条回复={first.reply_text} | 第二条待回={not second.replied}")
+        if scenario == "omitted_quote":
+            state.messages.extend(state.pending_self_messages)
+            bot.tick()
+            _check_model_response(bot.generator, caplog, "补回引用 Bot 的问题")
+            assert bot.generator.last_reply_source_messages == [second]
+            assert second.replied and any(part in second.reply_text for part in ("九点", "9点"))
+            assert not any(part in second.reply_text for part in ("没说过", "不是九点", "不是9点", "看串了"))
 
     def test_generation_failure_keeps_message_unreplied(self, bot, tmp_path):
         msg = ChatMessage(

@@ -1,6 +1,8 @@
 """主动插话（chime_in）：每个群冷却期内只能插一次；冷却中误标 chime_in 的回复，只有在没有任何现有触发时才丢弃。"""
 
+import json
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -244,6 +246,34 @@ def test_two_direct_messages_from_the_same_sender_need_a_specific_reference():
     gen.llm_client.content = '{"replies":["@既梦 没见过","@既梦 在呀"],"reply_to":[2,1]}'
     assert gen.generate(batch, batch, is_group=True) == ["没见过", "在呀"]
     assert gen.last_reply_source_messages == [second, first]
+
+
+@pytest.mark.parametrize(
+    "draft_refs, revised_refs, expected",
+    [([1], [2], [1]), ([1, 2], [2, 1], [1, 2]), ([1, 2], [2], [2])],
+    ids=["cross_target", "reordered", "subset"],
+)
+def test_iterate_only_preserves_original_reply_sources_in_order(monkeypatch, draft_refs, revised_refs, expected):
+    batch = [_m("松果", "@『宵桜』囡囡 集合点在哪？"), _m("纸条", "@『宵桜』囡囡 口令是什么？")]
+    generator = _gen()
+    generator.enable_skills = generator.enable_react_tools = False
+    generator.enable_self_refine = True
+    generator.sticker_prompt = "表情提示"
+    generator.llm_client.chat = Mock(side_effect=[
+        json.dumps({
+            "replies": [f"原答{ref}" for ref in draft_refs], "reply_to": draft_refs,
+            "sticker": {"tag": "安慰", "mode": "append"},
+        }),
+        json.dumps({"replies": [f"改写{ref}" for ref in revised_refs], "reply_to": revised_refs}),
+    ])
+    monkeypatch.setattr(generator, "_self_refine", lambda messages, deadline: ("fail", ["精简"], messages, ""))
+
+    replies = generator.generate(batch, batch, is_group=True)
+
+    edited = expected == revised_refs
+    assert replies == [f"{'改写' if edited else '原答'}{ref}" for ref in expected]
+    assert generator.last_reply_source_messages == [batch[ref - 1] for ref in expected]
+    assert (generator.last_sticker_meta is None) == edited
 
 
 @pytest.mark.parametrize("reference", ['[2]', '[true]', '[3]', '[]'])

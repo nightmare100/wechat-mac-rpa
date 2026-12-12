@@ -4,6 +4,7 @@
 import logging as _logging
 import os
 import random
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,7 +24,7 @@ from src.memory import MemoryEngine
 from src.models.base import ActionResult, ChatMessage, PerceptionResult, SenderType
 from src.perception.vision_pipeline import VisionPipeline
 from src.perception.tracememo_pipeline import TraceMemoError
-from src.reply.generator import ReplyGenerator, _get_judge_worker
+from src.reply.generator import ReplyGenerator, _UNKNOWN_SENDERS, _get_judge_worker, _sender_key
 from src.reply.policy import ReplyPolicy
 from src.reply.voice_policy import VoiceDecision, VoiceReplyPolicy, load_voice_reply_config
 from src.session.global_store import GlobalStore
@@ -37,6 +38,17 @@ WAKE_BACKLOG_SECONDS = 1800  # 醒来后多长时间内，聊天第一次看到�
 ONLINE_SILENCE_MINUTES = (20, 30)  # 答应朧月上线后静默多少分钟（随机）
 BURST_QUIET_SECONDS = 10  # 群里没 @ 我的消息：最新一条出现后这么久没新消息再回，把连发的几条合并成一次回复
 BURST_MAX_WAIT_SECONDS = 90  # 最早一条出现后最多等这么久，一直有人说话也照回
+
+
+_REPLY_CANCELLATION_RE = re.compile(
+    r"(?:(?:算了|收到|没事了)[\s，,。]+)?(?:请\s*)?"
+    r"(?P<reference>(?:刚才|刚刚|前面|上面|这次|这|那)(?:的)?(?:那|这)?(?:条|个|件)?"
+    r"(?:问题|消息|事)?[\s，,、]*)?"
+    r"(?P<all>都|全部)?"
+    r"(?:(?:先)?(?:不用|不必|不需要|别|不要|请勿)(?P<again>再)?(?:回复|回|补发)"
+    r"(?P<object>我|这条|那条)?|(?:取消|(?P<stop>停止))(?:补发|回复))"
+    r"(?:了|啦|哈|哦|呀|吧)?[\s，,。.!！~～]*"
+)
 
 
 @dataclass(frozen=True)
@@ -57,6 +69,38 @@ def _raw_with_thinking(raw_response: str, thinking: str) -> str:
     if not thinking:
         return raw_response
     return f"[思考过程]\n{thinking}\n\n[回复]\n{raw_response}"
+
+
+def _reply_cancellation_scope(text: str) -> Optional[str]:
+    text = (text or "").strip()
+    if text.startswith("@"):
+        names = {os.environ.get(key, "").strip() for key in ("BOT_NAME", "BOT_AT_KEYWORD")}
+        alternatives = "|".join(re.escape(name) for name in sorted(names - {""}, key=len, reverse=True))
+        mention = re.match(rf"^@(?:{alternatives})[\s，,：:]+", text) if alternatives else None
+        if not mention:
+            return None
+        text = text[mention.end():]
+    match = _REPLY_CANCELLATION_RE.fullmatch(text)
+    if not match:
+        return None
+    if match.group("reference") or match.group("object") in {"这条", "那条"}:
+        return "latest"
+    if match.group("all") or match.group("again") or match.group("stop"):
+        return "all"
+    return "latest"
+
+
+def _cancellation_matches_quote(cancellation: ChatMessage, source: ChatMessage) -> bool:
+    quote = " ".join((cancellation.quoted_text or "").split())
+    if not quote:
+        return True
+    text = " ".join((source.text or "").split())
+    if not text:
+        return False
+    if quote == text:
+        return True
+    match = re.match(r"^([^:：]+)[:：]\s*(.*)$", quote)
+    return bool(match and match.group(1).strip() == source.sender and match.group(2) == text)
 
 
 def _try_create_openclaw_client():
@@ -950,10 +994,16 @@ class WeChatBot:
                     self.debug_logger.log_action("switch", action_input=switch_target, success=True)
                 return
 
-            retry = group_retries.get(retry_key) if is_group else None
-            if retry is not None:
-                self._retry_group_replies(retry_key, retry, state.messages, tick_id)
-                return
+            if is_group:
+                retry = group_retries.get(retry_key)
+                self._cancel_group_reply_requests(chat_name, retry, state.messages)
+                if retry is not None:
+                    self._retry_group_replies(retry_key, retry, state.messages, tick_id)
+                    return
+                unreplied = [msg for msg in unreplied if not msg.replied]
+                to_reply = [msg for msg in to_reply if not msg.replied]
+                if not to_reply:
+                    return
 
             # 答应朧月上线后的静默期：只放行朧月 @ 囡囡的消息，其余标记已处理、不回复
             to_reply = self._filter_online_silence(chat_name, unreplied, to_reply)
@@ -1059,8 +1109,8 @@ class WeChatBot:
                 enable_unread_dedup=False if getattr(self, "_chat_send_failures", {}).get(chat_name) else None,
                 chime_in_image_enricher=self._enrich_chime_in_images if is_group else None,
             )
-            unresolved_mentions = getattr(self.generator, "last_unresolved_mentions", None)
-            unresolved_ids = {id(msg) for msg in unresolved_mentions} if isinstance(unresolved_mentions, list) else set()
+            unanswered_requests = getattr(self.generator, "last_unanswered_requests", None)
+            unanswered_ids = {id(msg) for msg in unanswered_requests} if isinstance(unanswered_requests, list) else set()
             t_gen_ms = (time.time() - t_gen_start) * 1000
             self.logger.info(f"[Perf][Tick] LLM generate total={t_gen_ms:.0f}ms replies={len(replies)}")
             reply_text = " | ".join(replies) if replies else ""
@@ -1203,21 +1253,21 @@ class WeChatBot:
                     return
                 # LLM 返回空 replies = 判断无需回复（群聊没@我/纯表情包等），
                 # 属正常决策。补明确日志，避免被误读为"漏回"。
-                if unresolved_ids:
-                    no_reply_reason = "回复编号无效，保留明确 @ 的消息"
+                if unanswered_ids:
+                    no_reply_reason = "明确 @ 或引用我的消息尚无对应回复，保留未读"
                 elif getattr(self.generator, "last_chime_in_dropped", False) is True:
                     no_reply_reason = "主动插话冷却中，丢弃"
                 else:
                     no_reply_reason = "LLM 判断无需回复"
                 self.logger.log_decision(
                     tick_id, should_reply=False,
-                    reason=f"{no_reply_reason} (未读 {len(unreplied)} 条，保留 {len(unresolved_ids)} 条)",
+                    reason=f"{no_reply_reason} (未读 {len(unreplied)} 条，保留 {len(unanswered_ids)} 条)",
                     latest_text=unreplied[-1].text if unreplied else ""
                 )
                 self.debug_logger.log_action("none", action_input="", success=False, error=no_reply_reason)
                 # 即使不回复，也标记为已处理，避免下一轮又当成未读
                 for msg in to_reply:
-                    if id(msg) not in unresolved_ids:
+                    if id(msg) not in unanswered_ids:
                         self.global_store.mark_replied(chat_name, msg, "(未回复)")
                 return
 
@@ -1459,7 +1509,7 @@ class WeChatBot:
                 pending_ids = {id(item.source) for item in pending}
                 for msg in unreplied:
                     key = id(msg)
-                    if key in pending_ids or key in unresolved_ids:
+                    if key in pending_ids or key in unanswered_ids:
                         continue
                     delivered = delivered_by_message.get(key, [])
                     if delivered or not send_failed:
@@ -1562,28 +1612,88 @@ class WeChatBot:
         for source_id, msg in remaining.items():
             self.global_store.mark_replied(key[0], msg, " | ".join(retry.delivered.get(source_id, [])))
 
+    def _cancel_group_reply_requests(
+        self, chat_name: str, retry: Optional[_GroupReplyRetry], history: list[ChatMessage],
+    ) -> None:
+        requests = [
+            (msg, scope) for msg in history if msg.sender_type == SenderType.OTHER and not msg.replied
+            and (scope := _reply_cancellation_scope(msg.text)) is not None
+        ]
+        if not requests:
+            return
+
+        positions = {id(msg): index for index, msg in enumerate(history)}
+        sources = {id(item.source): item.source for item in retry.pending} if retry else {}
+        request_senders = {(msg.chatroom_id, _sender_key(msg)) for msg, _ in requests}
+        # 保留已回复的请求作为定位参照，重复说「刚才那个不用回了」也不会转而取消更早的请求。
+        direct_requests = [
+            msg for msg in history[:positions[id(requests[-1][0])]]
+            if msg.sender_type == SenderType.OTHER and (msg.chatroom_id, _sender_key(msg)) in request_senders
+            and _reply_cancellation_scope(msg.text) is None
+        ]
+        sources.update({
+            id(msg): msg for msg in self.generator.direct_reply_triggers(chat_name, direct_requests, history)
+        })
+        newest_first = sorted(sources, key=lambda source_id: positions.get(source_id, -1), reverse=True)
+        cancelled: set[int] = set()
+        for msg, scope in requests:
+            sender = _sender_key(msg)
+            if sender[0] == "name" and (not sender[1] or sender[1] in _UNKNOWN_SENDERS):
+                continue
+            matches = [
+                source_id for source_id in newest_first
+                if positions.get(source_id, -1) < positions[id(msg)]
+                and sources[source_id].chatroom_id == msg.chatroom_id
+                and _sender_key(sources[source_id]) == sender
+                and _cancellation_matches_quote(msg, sources[source_id])
+            ]
+            if not matches or (msg.quoted_text and len(matches) != 1):
+                continue
+            if msg.quoted_text or scope == "latest":
+                matches = matches[:1]
+            cancelled.update(source_id for source_id in matches if not sources[source_id].replied)
+            self.global_store.mark_replied(chat_name, msg, "")
+
+        for source_id in cancelled:
+            delivered = retry.delivered.pop(source_id, []) if retry else []
+            self.global_store.mark_replied(chat_name, sources[source_id], " | ".join(delivered))
+        if cancelled:
+            if retry:
+                retry.pending = [item for item in retry.pending if id(item.source) not in cancelled]
+            self.logger.info("[ReplyRetry] '%s' 收到发起人的取消请求，取消 %d 条消息的待回或补发", chat_name, len(cancelled))
+
     def _retry_group_replies(
         self, key: tuple[str, Optional[str]], retry: _GroupReplyRetry, history: list[ChatMessage], tick_id: int,
     ) -> None:
         chat_name, chatroom_id = key
-        if self._in_send_backoff(chat_name):
+        if retry.pending and self._in_send_backoff(chat_name):
             self.logger.info("[ReplyRetry] '%s' 发送失败退避中", chat_name)
             return
 
         sent = []
         while retry.pending:
             item = retry.pending[0]
-            result = self._send_reply_text(chat_name, item.text, tick_id)
-            if not result.success or result.skipped:
-                break
+            if item.chime_in:
+                allowed = (
+                    self.generator.is_chime_in_enabled(chat_name)
+                    and not self.generator.in_chime_in_quiet_hours(chat_name)
+                )
+            else:
+                allowed = self.generator.is_direct_group_reply_enabled(chat_name)
+            if allowed:
+                result = self._send_reply_text(chat_name, item.text, tick_id)
+                if not result.success or result.skipped:
+                    break
+                sent.append(item)
+                self.generator.record_group_reply_delivery(chat_name, item.source, item.text, item.chime_in, history)
+                retry.delivered.setdefault(id(item.source), []).append(item.text)
+            else:
+                self.logger.info("[ReplyRetry] '%s' 对应回复入口已关闭，取消待补发回复", chat_name)
             retry.pending.pop(0)
-            sent.append(item)
-            self.generator.record_group_reply_delivery(chat_name, item.source, item.text, item.chime_in, history)
-            delivered = retry.delivered.setdefault(id(item.source), [])
-            delivered.append(item.text)
             if all(other.source is not item.source for other in retry.pending):
+                delivered = retry.delivered.get(id(item.source), [])
                 self.global_store.mark_replied(chat_name, item.source, " | ".join(delivered))
-            if retry.pending:
+            if allowed and retry.pending:
                 time.sleep(1.5)
 
         if sent:
@@ -1595,6 +1705,8 @@ class WeChatBot:
             )
         if not retry.pending or result.skipped:
             self._finish_group_reply_retry(key, retry)
+            self._chat_send_failures.pop(chat_name, None)
+            self._chat_send_backoff_until.pop(chat_name, None)
         elif self._record_send_outcome(chat_name, succeeded=False, send_failed=True, unreplied=[]):
             self._finish_group_reply_retry(key, retry)
 
