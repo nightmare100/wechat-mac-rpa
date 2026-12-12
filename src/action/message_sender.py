@@ -65,6 +65,7 @@ class WeChatMessageSender(MessageSender):
         automation: SystemAutomation | None = None,
         *,
         outgoing_text_snapshot: Callable[[str, str, int], Counter[Hashable]] | None = None,
+        visible_text_snapshot: Callable[[str, str], Counter[Hashable]] | None = None,
         window_lock: ContextManager | None = None,
     ):
         self.silent_mode = silent_mode
@@ -76,6 +77,8 @@ class WeChatMessageSender(MessageSender):
         # 防止并发 send 导致剪贴板内容互相覆盖/丢失
         self._send_lock = window_lock if window_lock is not None else threading.RLock()
         self._outgoing_text_snapshot = outgoing_text_snapshot
+        # TraceMemo 的本地库可能缺少已发消息。用当前聊天窗口补查，未确认时只继续查回执。
+        self._visible_text_snapshot = visible_text_snapshot
 
     def _in_silent_whitelist(self, chat_name: str) -> bool:
         """判断 chat_name 是否在静默白名单内。
@@ -251,6 +254,24 @@ class WeChatMessageSender(MessageSender):
             _logger.warning("[Sender] 读取发送确认失败 (%s)", type(exc).__name__)
             return None
 
+    def _read_visible_text_snapshot(self, chat_name: str, text: str) -> Counter[Hashable] | None:
+        if self._visible_text_snapshot is None:
+            return None
+        try:
+            return self._visible_text_snapshot(chat_name, text)
+        except Exception as exc:
+            _logger.warning("[Sender] 读取聊天窗口确认失败 (%s)", type(exc).__name__)
+            return None
+
+    def _confirmed_in_window(self, receipt: TextSendReceipt) -> bool:
+        if receipt.visible_before is None:
+            return False
+        observed = self._read_visible_text_snapshot(receipt.chat_name, receipt.text)
+        if observed is not None and observed - receipt.visible_before:
+            _logger.info("[Sender] 已在目标聊天窗口确认新发出的文本")
+            return True
+        return False
+
     def _submit_text(self, chat_name: str, text: str, previous: TextSendReceipt | None) -> ActionResult:
         since = previous.since if previous else max(0, int(time.time()) - 2)
         before = self._read_text_snapshot(chat_name, text, since)
@@ -263,8 +284,11 @@ class WeChatMessageSender(MessageSender):
                 _logger.warning("[Sender] 已确认上次发送，清理本次草稿失败 (%s)", type(exc).__name__)
             return ActionResult(True, sent_text=text, sent_at=previous.sent_at)
 
+        visible_before = self._read_visible_text_snapshot(chat_name, text)
         started_at = time.time()
-        pending = TextSendReceipt(chat_name, text, int(started_at), before, time.monotonic(), started_at)
+        pending = TextSendReceipt(
+            chat_name, text, int(started_at), before, time.monotonic(), started_at, visible_before,
+        )
         try:
             rc, err = self._send_return()
         except Exception as exc:
@@ -280,11 +304,13 @@ class WeChatMessageSender(MessageSender):
             if observed - before:
                 _logger.info("[Sender] 已在目标聊天确认新发出的文本")
                 return ActionResult(True, sent_text=text, sent_at=pending.sent_at)
+        if self._confirmed_in_window(pending):
+            return ActionResult(True, sent_text=text, sent_at=pending.sent_at)
 
         error = "微信聊天记录尚未确认发出此消息"
         if rc != 0:
             error = f"{error}（回车脚本返回失败：{err}）"
-        return ActionResult(False, error=error, text_receipt=pending)
+        return ActionResult(False, error=error, text_receipt=pending, awaiting_confirmation=rc == 0)
 
     # ------------------------------------------------------------------
     # 主发送方法
@@ -319,8 +345,17 @@ class WeChatMessageSender(MessageSender):
             if observed is not None and observed - previous.before:
                 _logger.info("[Sender] 已确认上一次发送的文本，跳过重复提交")
                 return ActionResult(True, sent_text=text, sent_at=previous.sent_at)
+            if self._visible_text_snapshot is not None:
+                if self._confirmed_in_window(previous):
+                    return ActionResult(True, sent_text=text, sent_at=previous.sent_at)
+                return ActionResult(
+                    False, error="上次提交结果仍未确认，继续查询回执",
+                    text_receipt=previous, awaiting_confirmation=True,
+                )
             if observed is None or time.monotonic() - previous.attempted_at < _TEXT_RETRY_WAIT_SECONDS:
-                return ActionResult(False, error="等待上一次发送确认", text_receipt=previous)
+                return ActionResult(
+                    False, error="等待上一次发送确认", text_receipt=previous, awaiting_confirmation=True,
+                )
 
         # 保存用户原始剪贴板内容（尽力恢复文本内容）
         original_clipboard = ""

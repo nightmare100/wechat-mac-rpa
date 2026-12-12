@@ -598,6 +598,66 @@ class TestWeChatBot:
         assert bot.generator.followup.candidates(group)
         assert not bot._group_reply_retries
 
+    @pytest.mark.parametrize("live", [
+        False,
+        pytest.param(True, marks=pytest.mark.skipif(
+            os.environ.get("RUN_LIVE_REPLY_TEST") != "1", reason="requires explicit live model run",
+        )),
+    ], ids=["stub", "deepseek"])
+    def test_tracememo_missing_outgoing_checks_window_without_resending(self, bot, monkeypatch, caplog, live):
+        from src.action.message_sender import WeChatMessageSender
+        from src.tests.test_live_reply_addressing import _check_model_response
+        from src.tests.test_message_sender import MockSystemAutomation
+
+        model = _configure_live_deepseek(monkeypatch) if live else Mock(last_thinking="")
+        if not live:
+            model.chat.return_value = '{"replies":["在呀"],"reply_to":[1]}'
+        group = "模拟群"
+        msg = ChatMessage("@团团 在吗？只要回一句", "甲", SenderType.OTHER, group, is_at_me=True, create_time=10)
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, [msg])
+        bot.perception.source_name = "tracememo"
+        bot.perception.started_at = 0
+        bot.perception.recent_group_messages_by_name.return_value = []
+        monkeypatch.setattr(bot, "_prepare_send_target", Mock(return_value=True))
+        visible = Mock(return_value=Counter({"visible": 1}))
+        clock = [100.0]
+        monkeypatch.setattr("src.action.message_sender.time.monotonic", lambda: clock[0])
+        sender = WeChatMessageSender(
+            automation=MockSystemAutomation(),
+            outgoing_text_snapshot=bot._outgoing_text_snapshot,
+            visible_text_snapshot=visible,
+            window_lock=bot._window_lock,
+        )
+        pasted = []
+        monkeypatch.setattr(sender, "_pbcopy", lambda text: (pasted.append(text) or 0, ""))
+        monkeypatch.setattr(sender, "_verify", lambda: (pasted[-1], 0, 0))
+        press_return = Mock(return_value=(0, ""))
+        monkeypatch.setattr(sender, "_send_return", press_return)
+        bot.sender = sender
+
+        bot.tick()
+        if live:
+            _check_model_response(bot.generator, caplog, "TraceMemo 缺少已发消息时检查聊天窗口")
+        assert not msg.replied and not state.pending_self_messages
+        assert bot._consecutive_send_failures == 0
+
+        clock[0] += 16
+        bot._chat_send_backoff_until[group] = 0
+        bot.tick()
+        press_return.assert_called_once()
+        assert not msg.replied and len(pasted) == 1
+        assert bot._consecutive_send_failures == 0
+        assert bot._chat_send_failures[group] == 2
+
+        visible.return_value = Counter({"visible": 2})
+        bot._chat_send_backoff_until[group] = 0
+        bot.tick()
+
+        press_return.assert_called_once()
+        assert msg.replied and msg.reply_text == pasted[0]
+        assert len(state.pending_self_messages) == 1
+        assert not bot._group_reply_retries
+
     def test_cancelled_text_receipt_cannot_confirm_another_users_identical_reply(self, bot, monkeypatch):
         from src.action.message_sender import WeChatMessageSender
         from src.tests.test_message_sender import MockSystemAutomation

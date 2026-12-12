@@ -172,12 +172,30 @@ class TestPasteVerification:
         first = sender.send("在呀", chat_name="甲群")
 
         assert not first.success and "尚未确认" in first.error
+        assert first.awaiting_confirmation
         press_return.assert_called_once()
         snapshot.return_value = Counter({("local", 1): 1, ("local", 2): 1})
 
         resumed = sender.send("在呀", chat_name="甲群", receipt=first.text_receipt)
 
         assert resumed.success and resumed.sent_at is not None
+        press_return.assert_called_once()
+
+    def test_return_error_counts_once_then_only_checks_receipt(self, monkeypatch):
+        monkeypatch.setattr("src.action.message_sender.time.sleep", Mock())
+        sender = WeChatMessageSender(
+            automation=MockSystemAutomation(pasted_texts=["在呀"]),
+            outgoing_text_snapshot=Mock(return_value=Counter()),
+            visible_text_snapshot=Mock(return_value=Counter()),
+        )
+        press_return = Mock(return_value=(1, "回车脚本出错"))
+        monkeypatch.setattr(sender, "_send_return", press_return)
+
+        first = sender.send("在呀", chat_name="甲群")
+        second = sender.send("在呀", chat_name="甲群", receipt=first.text_receipt)
+
+        assert not first.success and not first.awaiting_confirmation and first.text_receipt is not None
+        assert not second.success and second.awaiting_confirmation and second.text_receipt == first.text_receipt
         press_return.assert_called_once()
 
     def test_late_confirmation_during_retry_prevents_a_second_return(self, monkeypatch):
@@ -195,6 +213,24 @@ class TestPasteVerification:
         snapshot.side_effect = [Counter(), Counter({("local", 2): 1})]
 
         assert sender.send("在呀", chat_name="甲群", receipt=first.text_receipt).success
+        press_return.assert_called_once()
+
+    def test_visible_bubble_confirms_when_tracememo_has_no_outgoing_record(self, monkeypatch):
+        monkeypatch.setattr("src.action.message_sender.time.sleep", Mock())
+        database = Mock(return_value=Counter())
+        visible = Mock(side_effect=[Counter(), Counter({"visible": 1})])
+        sender = WeChatMessageSender(
+            automation=MockSystemAutomation(pasted_texts=["在呀"]),
+            outgoing_text_snapshot=database,
+            visible_text_snapshot=visible,
+        )
+        press_return = Mock(return_value=(0, ""))
+        monkeypatch.setattr(sender, "_send_return", press_return)
+
+        result = sender.send("在呀", chat_name="甲群")
+
+        assert result.success and result.sent_text == "在呀"
+        assert result.sent_at is not None and result.text_receipt is None
         press_return.assert_called_once()
 
     def test_missing_confirmation_source_blocks_return(self, monkeypatch):

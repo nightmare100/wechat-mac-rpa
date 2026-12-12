@@ -87,6 +87,7 @@ class TextSendReceipt:
     before: Counter[Hashable]
     attempted_at: float
     sent_at: float
+    visible_before: Optional[Counter[Hashable]] = None
 
 
 @dataclass
@@ -99,6 +100,7 @@ class ActionResult:
     skipped: bool = False
     sent_at: Optional[float] = None  # 观察确认后保留实际发送时间，可能早于确认到达
     text_receipt: Optional[TextSendReceipt] = None
+    awaiting_confirmation: bool = False  # 已提交或正在查询回执，本轮没有新的发送错误
 
 
 @dataclass

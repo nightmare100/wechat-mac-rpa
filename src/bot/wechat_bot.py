@@ -312,9 +312,10 @@ class WeChatBot:
         succeeded: bool,
         send_failed: bool,
         unreplied: list[ChatMessage],
+        awaiting_confirmation: bool = False,
         now: Optional[float] = None,
     ) -> bool:
-        """更新发送失败计数与退避；返回 True 表示单批失败达上限，应标记已处理不再死循环。"""
+        """更新单批重试预算和全局发送失败计数；返回 True 表示单批已达重试上限。"""
         if not hasattr(self, "_consecutive_send_failures"):
             self._consecutive_send_failures = 0
         if not hasattr(self, "_chat_send_failures"):
@@ -332,15 +333,16 @@ class WeChatBot:
             return False
 
         ts = time.time() if now is None else now
-        self._consecutive_send_failures += 1
         chat_fails = self._chat_send_failures.get(chat_name, 0) + 1
         self._chat_send_failures[chat_name] = chat_fails
 
         backoff_sec = min(60.0, 15.0 * (2 ** (chat_fails - 1)))
         self._chat_send_backoff_until[chat_name] = ts + backoff_sec
 
+        if not awaiting_confirmation:
+            self._consecutive_send_failures += 1
         max_total = getattr(self, "_max_consecutive_send_failures", 5)
-        if max_total > 0 and self._consecutive_send_failures >= max_total:
+        if not awaiting_confirmation and max_total > 0 and self._consecutive_send_failures >= max_total:
             msg = (
                 f"[Bot] 连续发送失败达到上限 ({self._consecutive_send_failures}/{max_total})，"
                 f"疑似微信窗口/焦点异常，自动停止主循环以防空耗 Token"
@@ -352,7 +354,7 @@ class WeChatBot:
         retry_limit = getattr(self, "_send_retry_limit", 3)
         if retry_limit > 0 and chat_fails >= retry_limit:
             self.logger.warning(
-                "[Bot] '%s' 连续发送失败 %d 次（已达单批重试上限 %d），放弃该批未读以防死循环",
+                "[Bot] '%s' 有 %d 轮未确认送达（已达单批重试上限 %d），结束该批发送任务",
                 chat_name, chat_fails, retry_limit,
             )
             self._chat_send_failures.pop(chat_name, None)
@@ -362,8 +364,9 @@ class WeChatBot:
             return True
 
         self.logger.info(
-            "[Bot] 发送失败 (%d/%d，全局连续 %d/%d)，退避 %.0fs 后重试 %s",
-            chat_fails, retry_limit, self._consecutive_send_failures, max_total, backoff_sec, chat_name,
+            "[Bot] %s (%d/%d，全局连续发送失败 %d/%d)，退避 %.0fs 后重试 %s",
+            "等待发送确认" if awaiting_confirmation else "发送失败", chat_fails, retry_limit,
+            self._consecutive_send_failures, max_total, backoff_sec, chat_name,
         )
         return False
 
@@ -543,9 +546,11 @@ class WeChatBot:
             mood_engine=self.mood_engine,
         )
         self.generator._system_prompt()  # persona 占位符（BOT_NAME 等）未配置时启动即报错
+        tracememo_source = getattr(self.perception, "source_name", None) == "tracememo"
         self.sender = WeChatMessageSender(
             silent_mode=os.environ.get("WECHAT_SILENT_MODE") == "1",
             outgoing_text_snapshot=self._outgoing_text_snapshot,
+            visible_text_snapshot=self._visible_outgoing_text_snapshot if tracememo_source else None,
             window_lock=self._window_lock,
         )
         self.treasure_flow = self._build_treasure_flow()
@@ -1313,6 +1318,7 @@ class WeChatBot:
             send_failed = False
             failed_reply_index = None
             failed_receipt = None
+            awaiting_confirmation = False
             send_skipped = False  # 静默模式跳过（非真实失败），应视为已处理避免卡循环
             sent_replies = []
             confirmed_replies: dict[int, str] = {}
@@ -1468,6 +1474,7 @@ class WeChatBot:
                     send_failed = True
                     failed_reply_index = i
                     failed_receipt = getattr(action_result, "text_receipt", None)
+                    awaiting_confirmation = getattr(action_result, "awaiting_confirmation", False) is True
                     break
                 if i < len(replies) - 1:
                     time.sleep(1.5)
@@ -1561,7 +1568,10 @@ class WeChatBot:
                     self._record_send_outcome(
                         chat_name, succeeded=True, send_failed=False, unreplied=[],
                     )
-                if pending and self._record_send_outcome(chat_name, succeeded=False, send_failed=True, unreplied=[]):
+                if pending and self._record_send_outcome(
+                    chat_name, succeeded=False, send_failed=True, unreplied=[],
+                    awaiting_confirmation=awaiting_confirmation,
+                ):
                     self._finish_group_reply_retry(retry_key, self._group_reply_retries[retry_key])
             elif not send_failed or sent_replies:
                 # 私聊及没有来源映射的旧入口，按原批次收尾，避免重复发送已送达的内容。
@@ -1581,7 +1591,8 @@ class WeChatBot:
                     self.logger.info("[Bot] 静默跳过已 mark_replied，下轮不再重试 %s", chat_name)
             else:
                 self._record_send_outcome(
-                    chat_name, succeeded=False, send_failed=True, unreplied=unreplied
+                    chat_name, succeeded=False, send_failed=True, unreplied=unreplied,
+                    awaiting_confirmation=awaiting_confirmation,
                 )
 
             # Judge 评分已由 generator._submit_to_judge 异步处理（唯一路径）
@@ -1755,7 +1766,10 @@ class WeChatBot:
             self._finish_group_reply_retry(key, retry)
             self._chat_send_failures.pop(chat_name, None)
             self._chat_send_backoff_until.pop(chat_name, None)
-        elif self._record_send_outcome(chat_name, succeeded=False, send_failed=True, unreplied=[]):
+        elif self._record_send_outcome(
+            chat_name, succeeded=False, send_failed=True, unreplied=[],
+            awaiting_confirmation=getattr(result, "awaiting_confirmation", False) is True,
+        ):
             self._finish_group_reply_retry(key, retry)
 
     def _record_reply_relationships(
@@ -2193,7 +2207,10 @@ class WeChatBot:
     def _send_text(self, chat_name: str, text: str, *, receipt: TextSendReceipt | None = None) -> ActionResult:
         with self._window_lock:
             if not self._prepare_send_target(chat_name):
-                return ActionResult(False, error="无法打开或校验目标聊天", text_receipt=receipt)
+                return ActionResult(
+                    False, error="无法打开或校验目标聊天", text_receipt=receipt,
+                    awaiting_confirmation=receipt is not None and getattr(self.perception, "source_name", None) == "tracememo",
+                )
             if receipt is not None:
                 return self.sender.send(text, chat_name=chat_name, receipt=receipt)
             return self.sender.send(text, chat_name=chat_name)
@@ -2210,7 +2227,9 @@ class WeChatBot:
                     and WeChatMessageSender._clipboard_text_matches(text, msg.text)
                 }
                 return Counter(identities)
+        return self._visible_outgoing_text_snapshot(chat_name, text)
 
+    def _visible_outgoing_text_snapshot(self, chat_name: str, text: str) -> Counter:
         from src.message.extractor import MessageExtractor
 
         capture = self.perception.capture.capture()
