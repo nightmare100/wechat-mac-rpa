@@ -31,7 +31,14 @@ def _m(sender, text):
 
 
 def _run(gen, msg):
-    return gen.generate([msg], [msg], is_group=True)
+    return _generate_and_send(gen, [msg], [msg])
+
+
+def _generate_and_send(gen, messages, history):
+    replies = gen.generate(messages, history, is_group=True)
+    for i, reply in enumerate(replies):
+        gen.record_reply_sent(i, reply)
+    return replies
 
 
 @pytest.fixture(autouse=True)
@@ -110,6 +117,7 @@ def test_cooldown_expires(monkeypatch):
     _run(gen, _m("得闲射击", "100 抽 5 件套"))
     gen.chime_in_last["群"] -= gen.chime_in_cooldown + 1
     assert gen.chime_in_allowed("群")
+    gen.llm_client.content = '{"replies":["@既梦 下次好运"]}'
     assert _run(gen, _m("既梦", "300次 歪到姥姥家了"))
 
 
@@ -136,11 +144,42 @@ def test_unflagged_chime_in_still_counts():
     assert gen.last_chime_in_dropped is True
 
 
-def test_unmatched_target_falls_back_to_whole_batch():
-    """回复里 @ 的昵称对不上任何未读发送者时按整批判断，批里有 @ 就不当插话丢弃。"""
-    gen = _gen('{"replies":["@相缺缺缺 在哒"]}')
+@pytest.mark.parametrize("reply", ["会长确实稳呀", "@不在本批 会长确实稳呀"])
+def test_unknown_target_cannot_borrow_another_persons_mention(reply):
+    import json
+
+    gen = _gen(json.dumps({"replies": [reply, "@相缺 在哒"]}))
     gen.chime_in_last["群"] = time.time()
-    assert _run(gen, _m("相缺", "@『宵桜』囡囡 在吗"))
+    batch = [_m("相缺", "@『宵桜』囡囡 在吗"), _m("既梦", "会长这个有点牛啊")]
+    assert gen.generate(batch, batch, is_group=True) == ["在哒"]
+
+
+def test_same_nickname_followup_is_separated_by_wxid():
+    gen = _gen()
+    first = _m("群友甲", "@『宵桜』囡囡 通天塔怎么打")
+    first.sender_wxid = "wx_a"
+    gen.followup.record("群", [first], ["@群友甲 通天塔挺难"])
+    other = _m("群友甲", "确实，通天塔挺难")
+    other.sender_wxid = "wx_b"
+    assert gen.direct_reply_triggers("群", [other]) == []
+    other.sender_wxid = "wx_a"
+    other.sender = "改过的昵称"
+    assert gen.direct_reply_triggers("群", [other]) == [other]
+
+
+def test_generation_waits_for_delivery_before_chime_cooldown_and_followup():
+    gen = _gen(MIXED)
+    batch = _mixed_batch()
+    replies = gen.generate(batch, batch, is_group=True)
+    assert replies == ["在哒", "欧皇"]
+    assert gen.chime_in_allowed("群")
+    assert gen.followup.candidates("群") == []
+    gen.record_reply_sent(0, replies[0])
+    assert gen.chime_in_allowed("群")
+    assert [name for name, _ in gen.followup.candidates("群")] == ["相缺"]
+    gen.record_reply_sent(1, replies[1])
+    assert not gen.chime_in_allowed("群")
+    assert {name for name, _ in gen.followup.candidates("群")} == {"相缺", "得闲射击"}
 
 
 def test_session_tells_llm_whether_chime_in_allowed():
@@ -162,7 +201,7 @@ def test_mixed_batch_starts_cooldown_and_gives_rounds_to_chime_target():
     """同批既有被 @ 的回复又有插话：两条都发，插话照样开始冷却，插话对象也拿到接话额度。"""
     gen = _gen(MIXED)
     batch = _mixed_batch()
-    assert len(gen.generate(batch, batch, is_group=True)) == 2
+    assert len(_generate_and_send(gen, batch, batch)) == 2
     assert not gen.chime_in_allowed("群")
     assert {s for s, _ in gen.followup.candidates("群")} == {"相缺", "得闲射击"}
 
@@ -171,15 +210,65 @@ def test_mixed_batch_in_cooldown_drops_only_chime_reply():
     gen = _gen(MIXED)
     gen.chime_in_last["群"] = time.time()
     batch = _mixed_batch()
-    replies = gen.generate(batch, batch, is_group=True)
+    replies = _generate_and_send(gen, batch, batch)
     assert len(replies) == 1 and replies[0].endswith("在哒")
     assert gen.last_chime_in_dropped is True
     assert [s for s, _ in gen.followup.candidates("群")] == ["相缺"]
 
 
+def test_same_sender_cannot_use_an_earlier_mention_for_another_message():
+    direct = _m("既梦", "@『宵桜』囡囡 在吗")
+    directed_elsewhere = _m("既梦", "@会长 这波太稳了")
+    aside = _m("既梦", "今天又十连出红了")
+    batch = [direct, directed_elsewhere, aside]
+    gen = _gen('{"replies":["@既梦 会长确实稳"]}')
+    gen.chime_in_last["群"] = time.time()
+
+    assert gen.generate(batch, batch, is_group=True) == []
+    gen.llm_client.content = '{"replies":["@既梦 会长确实稳","@既梦 欧皇","@既梦 在呀"],"reply_to":[2,3,1]}'
+    assert gen.generate(batch, batch, is_group=True) == ["在呀"]
+    assert gen.last_reply_source_messages == [direct]
+
+    gen.chime_in_last.clear()
+    assert gen.generate(batch, batch, is_group=True) == ["欧皇", "在呀"]
+    assert gen.last_reply_source_messages == [aside, direct]
+
+
+def test_two_direct_messages_from_the_same_sender_need_a_specific_reference():
+    first = _m("既梦", "@『宵桜』囡囡 在吗")
+    second = _m("既梦", "@『宵桜』囡囡 这个图你见过吗")
+    batch = [first, second]
+    gen = _gen('{"replies":["@既梦 没见过"]}')
+    assert gen.generate(batch, batch, is_group=True) == []
+
+    gen.llm_client.content = '{"replies":["@既梦 没见过","@既梦 在呀"],"reply_to":[2,1]}'
+    assert gen.generate(batch, batch, is_group=True) == ["没见过", "在呀"]
+    assert gen.last_reply_source_messages == [second, first]
+
+
+@pytest.mark.parametrize("reference", ['[2]', '[true]', '[3]', '[]'])
+def test_reply_reference_cannot_override_a_different_mentioned_identity(reference):
+    first = _m("小红花", "@『宵桜』囡囡 在吗")
+    second = _m("小红果", "@『宵桜』囡囡 你好呀")
+    first.sender_wxid, second.sender_wxid = "wx_a", "wx_b"
+    batch = [first, second]
+    gen = _gen('{"replies":["@小红花 在呀"],"reply_to":' + reference + '}')
+    assert gen.generate(batch, batch, is_group=True) == []
+
+
+@pytest.mark.parametrize("keep_rate, expected", [(0, "这就来啦"), (1, "@Alice Bob 这就来啦")])
+def test_group_reply_mention_uses_the_complete_nickname(monkeypatch, keep_rate, expected):
+    monkeypatch.setattr("src.reply.generator.AT_KEEP_RATE", keep_rate)
+    gen = _gen('{"replies":["@Alice Bob 这就来啦"],"reply_to":[2]}')
+    batch = [_m("Alice", "我先开打了"), _m("Alice Bob", "@『宵桜』囡囡 在吗")]
+    assert gen.generate(batch, batch, is_group=True) == [expected]
+    assert gen.last_reply_source_messages == [batch[1]]
+
+
 def test_dropped_flag_resets_on_next_generate():
     gen = _gen()
     _run(gen, _m("得闲射击", "100 抽 5 件套"))
+    gen.llm_client.content = '{"replies":["@既梦 下次好运"]}'
     assert _run(gen, _m("既梦", "300次 歪到姥姥家了")) == []
     assert gen.last_chime_in_dropped is True
     gen.llm_client.content = '{"replies":["@相缺 在哒"]}'
@@ -214,7 +303,7 @@ def test_quoting_self_bypasses_cooldown_and_opens_followup(quote):
     own = ChatMessage(text="今天手气不错", sender="自己", sender_type=SenderType.SELF, chat_name="群")
     msg = _m("相缺", "确实")
     msg.quoted_text = quote
-    assert gen.generate([msg], [own, msg], is_group=True)
+    assert _generate_and_send(gen, [msg], [own, msg])
     assert gen.chime_in_last["群"] == before
     assert dict(gen.followup.candidates("群"))["相缺"] >= 2
 
@@ -344,6 +433,7 @@ def test_chime_in_quiet_hours_blocks_only_chime_in(monkeypatch):
     at_bot = _m("相缺", "@『宵桜』囡囡 在吗")
     assert gen.group_reply_candidates("群", [msg, at_bot], [msg, at_bot]) == [at_bot]
     assert "<chime_in_allowed>false</chime_in_allowed>" in gen._build_user_prompt([msg], [msg], is_group=True)
+    gen.llm_client.content = '{"replies":["@既梦 下次好运"]}'
     assert _run(gen, msg) == []
     assert gen.last_chime_in_dropped is True
     assert "群" not in gen.chime_in_last

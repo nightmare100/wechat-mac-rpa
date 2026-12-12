@@ -70,6 +70,31 @@ def test_debounce_by_batch_turns_and_idle_timeout(tmp_path):
     engine.store.close()
 
 
+def test_recording_and_evaluation_use_the_delivered_reply_source(tmp_path):
+    clock = [1_700_000_000.0]
+    engine = _make_engine(tmp_path, clock)
+    llm = _FakeLLM('{"events":[]}')
+    evaluator = RelationshipEvaluator(engine, llm, batch_turns=1, now=lambda: clock[0])
+    target = _msg("攻略刚整理好", "小红花", "wx_a")
+    other = _msg("求发个语音呗", "小红果", "wx_b")
+    messages = [target, other]
+    replies = ["我这会儿不方便"]
+    refs = [target]
+
+    negative = engine.record_replies("测试群", messages, replies, reply_source_messages=refs)
+    assert negative == {}
+    assert engine.store.get("room_1", "wxid:wx_a") is not None
+    assert engine.store.get("room_1", "wxid:wx_b") is None
+
+    assert evaluator.enqueue_replies("测试群", messages, replies, reply_source_messages=refs) == 1
+    assert evaluator.flush_due() == 0
+    assert len(llm.calls) == 1
+    prompt = llm.calls[0][-1]["content"]
+    assert "攻略刚整理好" in prompt
+    assert "求发个语音呗" not in prompt
+    engine.store.close()
+
+
 def test_filters_invalid_low_confidence_duplicate_and_daily_chat(tmp_path):
     clock = [1_700_000_000.0]
     engine = _make_engine(tmp_path, clock)

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """L5 Bot Orchestrator 单元测试"""
 
+import json
+import os
 from unittest.mock import Mock
 
 import pytest
@@ -10,6 +12,39 @@ from src.bot.wechat_bot import WeChatBot
 from src.capture.window_capture import WeChatNotReadyError
 from src.layout.profile import PROFILE_WECHAT_MAC_1760X1280
 from src.models.base import ActionResult, ChatListItem, ChatMessage, PerceptionResult, Rect, SenderType
+from src.reply.generator import ReplyGenerator
+from src.session.global_store import ChatState, GlobalStore
+
+
+def _configure_group_reply_simulation(bot, monkeypatch, model, batch):
+    group = batch[0].chat_name
+    for key, value in {
+        "ENABLE_DIRECT_GROUP_REPLY": "1", "ENABLE_CHIME_IN": "1",
+        "CHIME_IN_COOLDOWN_MINUTES": "10", "CHIME_IN_QUIET_HOURS": "off",
+        "ENABLE_SELF_REFINE": "0", "ENABLE_GAME_KNOWLEDGE": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr("src.reply.generator.AT_KEEP_RATE", 0)
+    monkeypatch.setattr("src.bot.wechat_bot.time.sleep", Mock())
+    bot.group_config = None
+    bot.generator = ReplyGenerator(llm_client=model)
+    bot.generator.enable_skills = bot.generator.enable_react_tools = False
+    bot.generator._started_at = 0
+    bot.voice_policy = bot.sticker_policy = bot.memory_engine = None
+    bot._wait_for_burst = Mock(return_value=False)
+    bot.policy = Mock()
+    bot.policy.should_reply.return_value = True
+    bot.relationship_engine = Mock()
+    bot.sender = Mock(silent_mode=False)
+    bot.sender.send.return_value = ActionResult(success=True)
+    bot.perception.perceive.return_value = PerceptionResult(group, batch, [], "", is_group=True)
+    state = ChatState(group, group, is_group=True, messages=list(batch))
+    store = bot.global_store
+    store.chats[group] = state
+    store._dirty = set()
+    store.mark_replied.side_effect = lambda *args: GlobalStore.mark_replied(store, *args)
+    store.merge_tick.side_effect = lambda *args, **kwargs: (state, [m for m in batch if not m.replied])
+    return state
 
 
 class TestWeChatBot:
@@ -379,6 +414,156 @@ class TestWeChatBot:
 
         bot.global_store.mark_replied.assert_called_once_with("测试群", msg, "第一条")
         bot._update_tick_send_result.assert_called_once_with(2, ["第一条"], success=False)
+
+    @pytest.mark.parametrize("successes", [(False,), (True, False), (True, True)])
+    def test_group_state_only_advances_for_successfully_delivered_replies(self, bot, monkeypatch, successes):
+        monkeypatch.setenv("BOT_AT_KEYWORD", "囡囡")
+        model = Mock()
+        model.chat.return_value = '{"replies":["@甲 在呀","@乙 欧皇"],"reply_to":[1,2],"chime_in":true}'
+        group = "测试群"
+        batch = [
+            ChatMessage("@囡囡 在吗", "甲", SenderType.OTHER, group, sender_wxid="wx_a", create_time=100),
+            ChatMessage("十连出红啦", "乙", SenderType.OTHER, group, sender_wxid="wx_b", create_time=101),
+        ]
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, batch)
+        bot.sender.send.side_effect = [ActionResult(success=success) for success in successes]
+
+        bot.tick()
+
+        assert bot.sender.send.call_count == len(successes)
+        expected = {name for name, success in zip(("甲", "乙"), successes) if success}
+        assert {name for name, _ in bot.generator.followup.candidates(group)} == expected
+        assert (group in bot.generator.chime_in_last) == ("乙" in expected)
+        assert [msg.reply_text for msg in batch] == [
+            "在呀" if "甲" in expected else "",
+            "欧皇" if "乙" in expected else "",
+        ]
+        assert [msg.replied for msg in batch] == [name in expected for name in ("甲", "乙")]
+        if expected:
+            recorded = bot.relationship_engine.record_replies.call_args
+            assert recorded.kwargs["reply_source_messages"] == [m for m in batch if m.replied]
+
+        if successes == (True, False):
+            assert bot._in_send_backoff(group)
+            bot._chat_send_backoff_until[group] = 0
+            state.messages.extend(state.pending_self_messages)
+            bot.generator._pending_group_replies.clear()
+            model.chat.reset_mock()
+            model.chat.return_value = '{"replies":[]}'
+            bot.sender.send.side_effect = [ActionResult(success=True)]
+            bot.sender.send.reset_mock()
+
+            bot.tick()
+
+            bot.sender.send.assert_called_once_with("欧皇", chat_name=group)
+            model.chat.assert_not_called()
+            assert [msg.reply_text for msg in batch] == ["在呀", "欧皇"]
+            assert all(msg.replied for msg in batch)
+            assert not bot._chat_send_failures
+
+    def test_group_retries_the_unsent_part_of_the_same_message(self, bot, monkeypatch):
+        monkeypatch.setenv("BOT_AT_KEYWORD", "囡囡")
+        model = Mock()
+        model.chat.return_value = '{"replies":["第一条","第二条"],"reply_to":[1,1]}'
+        msg = ChatMessage("@囡囡 讲一下", "甲", SenderType.OTHER, "测试群", is_at_me=True)
+        _configure_group_reply_simulation(bot, monkeypatch, model, [msg])
+        bot.sender.send.side_effect = [ActionResult(True), ActionResult(False), ActionResult(True)]
+
+        bot.tick()
+        assert not msg.replied
+
+        bot.tick()
+        assert bot.sender.send.call_count == 2
+        bot._chat_send_backoff_until[msg.chat_name] = 0
+        bot.tick()
+
+        assert [call.args[0] for call in bot.sender.send.call_args_list] == ["第一条", "第二条", "第二条"]
+        assert model.chat.call_count == 1
+        assert msg.replied and msg.reply_text == "第一条 | 第二条"
+        assert not bot._group_reply_retries
+
+    @pytest.mark.parametrize("first_number", [1, 99])
+    def test_invalid_reply_number_preserves_explicit_mentions(self, bot, monkeypatch, first_number):
+        monkeypatch.setenv("BOT_AT_KEYWORD", "囡囡")
+        model = Mock()
+        model.chat.return_value = json.dumps({"replies": ["@甲 在呀", "@乙 可以"], "reply_to": [first_number, 99]})
+        group = "测试群"
+        first = ChatMessage("@囡囡 在吗", "甲", SenderType.OTHER, group, create_time=100)
+        second = ChatMessage("@囡囡 能说一下吗", "乙", SenderType.OTHER, group, create_time=101)
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, [first, second])
+
+        bot.tick()
+
+        assert first.replied == (first_number == 1)
+        assert not second.replied
+        state.messages.extend(state.pending_self_messages)
+        model.chat.return_value = json.dumps({"replies": ["@乙 可以"], "reply_to": [1 if first.replied else 2]})
+        bot.tick()
+
+        assert 'handled="true"' not in bot.generator.last_user_prompt
+        assert second.replied and second.reply_text == "可以"
+
+    @pytest.mark.skipif(os.environ.get("RUN_LIVE_REPLY_TEST") != "1", reason="requires explicit live model run")
+    @pytest.mark.parametrize("scenario", ["send_failure", "invalid_number"])
+    def test_live_group_reply_delivery(self, bot, monkeypatch, caplog, scenario):
+        from src.tests.test_live_reply_addressing import _MODEL_SETTINGS, _check_model_response, _load_live_env
+        from src.utils.qwen_client import QwenClient
+
+        _load_live_env(monkeypatch, _MODEL_SETTINGS)
+        monkeypatch.setenv("BOT_NAME", "团团")
+        monkeypatch.setenv("BOT_AT_KEYWORD", "团团")
+        monkeypatch.setenv("BUDDY_NAME", "阿序")
+        monkeypatch.setenv("BUDDY_MATCH", "阿序")
+        monkeypatch.setenv("ENABLE_PERSONA_FEW_SHOTS", "0")
+        monkeypatch.setenv("ENABLE_FACT_CHECK", "0")
+        client = QwenClient()
+        assert "deepseek" in client.model.lower(), "请通过 LLM_MODEL 选择 DeepSeek 模型"
+        real_chat = client.chat
+        model_outputs = []
+
+        def chat(*args, **kwargs):
+            response = real_chat(*args, **kwargs)
+            payload = ReplyGenerator._extract_json(response)
+            if payload and payload.get("replies"):
+                model_outputs.append(payload["replies"])
+                if scenario == "invalid_number" and len(model_outputs) == 1:
+                    payload["reply_to"] = [99] * len(payload["replies"])
+                    return json.dumps(payload, ensure_ascii=False)
+            return response
+
+        model_spy = Mock(side_effect=chat)
+        monkeypatch.setattr(client, "chat", model_spy)
+        group = "模拟群"
+        msg = ChatMessage("@团团 在吗？回我一句就好", "测试成员甲", SenderType.OTHER, group, is_at_me=True)
+        _configure_group_reply_simulation(bot, monkeypatch, client, [msg])
+        if scenario == "send_failure":
+            bot.sender.send.side_effect = [ActionResult(False, error="模拟发送失败")]
+
+        bot.tick()
+        _check_model_response(bot.generator, caplog, scenario)
+        assert model_outputs, "DeepSeek 没有生成非空的回复"
+        assert not msg.replied
+        if scenario == "send_failure":
+            attempted = bot.sender.send.call_args.args[0]
+            pending = bot._group_reply_retries[(group, None)].pending
+            expected = [item.text for item in pending]
+            assert expected[0] == attempted
+            bot.sender.send.side_effect = None
+            bot._chat_send_backoff_until[group] = 0
+        else:
+            bot.sender.send.assert_not_called()
+
+        bot.tick()
+        assert msg.replied and msg.reply_text
+        if scenario == "send_failure":
+            assert [call.args[0] for call in bot.sender.send.call_args_list] == [attempted, *expected]
+            assert model_spy.call_count == 1
+            assert msg.reply_text == " | ".join(expected)
+        else:
+            _check_model_response(bot.generator, caplog, scenario)
+            assert len(model_outputs) == 2
+            assert bot.sender.send.call_count >= 1
+        print(f"{client.model} | {scenario} | {msg.reply_text}")
 
     def test_generation_failure_keeps_message_unreplied(self, bot, tmp_path):
         msg = ChatMessage(

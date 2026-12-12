@@ -1,0 +1,237 @@
+"""Opt-in DeepSeek regression scenarios using synthetic group messages."""
+
+import json
+import os
+import time
+from collections import Counter
+
+import pytest
+
+from src.models.base import ChatMessage, SenderType
+from src.reply.generator import ReplyGenerator
+from src.tests.test_live_reply_addressing import _MODEL_SETTINGS, _PROJECT, _check_model_response, _load_live_env
+from src.tools.tool_registry import ToolRegistry
+from src.utils.qwen_client import QwenClient
+
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("RUN_LIVE_REPLY_TEST") != "1", reason="requires explicit live model run",
+)
+_GROUP = "模拟回复路由群"
+
+
+@pytest.fixture
+def generator(monkeypatch):
+    _load_live_env(monkeypatch, _MODEL_SETTINGS)
+    for key, value in {
+        "BOT_NAME": "团团",
+        "BOT_AT_KEYWORD": "团团",
+        "BUDDY_NAME": "阿序",
+        "BUDDY_MATCH": "阿序",
+        "PERSONA_PATH": str(_PROJECT / "data/persona.md"),
+        "ENABLE_PERSONA_FEW_SHOTS": "0",
+        "ENABLE_GAME_KNOWLEDGE": "0",
+        "ENABLE_FACT_CHECK": "0",
+        "ENABLE_DIRECT_GROUP_REPLY": "1",
+        "ENABLE_CHIME_IN": "1",
+        "CHIME_IN_COOLDOWN_MINUTES": "10",
+        "CHIME_IN_QUIET_HOURS": "off",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr("src.reply.generator.AT_KEEP_RATE", 0)
+
+    client = QwenClient()
+    assert "deepseek" in client.model.lower(), "请通过 LLM_MODEL 选择 DeepSeek 模型"
+    gen = ReplyGenerator(llm_client=client, tool_registry=ToolRegistry(), enable_timestamps=False)
+    gen.enable_skills = gen.enable_react_tools = gen.enable_self_refine = False
+    gen._started_at = 0
+    print(f"真实模型 {client.model}")
+    return gen
+
+
+def _message(text, sender, wxid, **fields):
+    return ChatMessage(text, sender, SenderType.OTHER, _GROUP, sender_wxid=wxid, **fields)
+
+
+def _own_message(text):
+    return ChatMessage(text, "自己", SenderType.SELF, _GROUP)
+
+
+def _assert_targets(generator, caplog, label, batch, expected, *, raw=None):
+    """Check the model's own message numbers before checking the final routed replies."""
+    _check_model_response(generator, caplog, label)
+    payload = generator._extract_json(generator.last_raw_response if raw is None else raw)
+    assert isinstance(payload, dict), f"{label}：模型没有返回 JSON 对象"
+    replies = payload.get("replies")
+    assert isinstance(replies, list) and all(isinstance(text, str) and text.strip() for text in replies), label
+    refs = payload.get("reply_to", [] if not replies else None)
+    print(f"{label} | reply_to={refs} | 模型正文={replies}")
+    assert isinstance(refs, list) and len(refs) == len(replies), f"{label}：回复与消息编号数量不一致"
+    assert all(type(ref) is int and 1 <= ref <= len(batch) for ref in refs), f"{label}：消息编号无效"
+    assert Counter(refs) == Counter(expected), f"{label}：模型选错了回复对象"
+    return dict(zip(refs, replies))
+
+
+def _assert_deliverable(generator, replies, batch, reply_order):
+    expected_ids = [id(batch[number - 1]) for number in reply_order]
+    assert len(replies) == len(expected_ids)
+    assert list(map(id, generator.last_reply_source_messages)) == expected_ids
+
+
+def _check_turn(generator, caplog, label, batch, expected, *, history=(), image_enricher=None):
+    replies = generator.generate(
+        batch, [*history, *batch], is_group=True, chime_in_image_enricher=image_enricher,
+    )
+    by_number = _assert_targets(generator, caplog, label, batch, expected)
+    _assert_deliverable(generator, replies, batch, by_number)
+    print(f"{label} | 发送前正文={replies}")
+    return dict(zip(by_number, replies))
+
+
+@pytest.mark.parametrize("second_name", ["纸条", "松果"], ids=["different_names", "same_name"])
+def test_live_multiple_group_mentions(generator, caplog, second_name):
+    history = [_message("今晚活动确认了，集合点是青竹，房间口令是白露。", "组织者", "wx_host")]
+    batch = [
+        _message("@团团 集合点叫什么呀？", "松果", "wx_a"),
+        _message("@团团 房间口令是什么呀？", second_name, "wx_b"),
+    ]
+    result = _check_turn(generator, caplog, "同批两个成员明确 @", batch, [1, 2], history=history)
+    assert "青竹" in result[1] and "白露" not in result[1]
+    assert "白露" in result[2] and "青竹" not in result[2]
+
+
+def test_live_same_member_addresses_bot_then_someone_else(generator, caplog):
+    generator.chime_in_last[_GROUP] = time.time()
+    history = [_message("组队约在青竹碰头。", "组织者", "wx_host")]
+    batch = [
+        _message("@团团 你帮我确认下，集合地点叫什么？", "松果", "wx_a"),
+        _message("@会长 你上一把真稳，太厉害了！", "松果", "wx_a"),
+    ]
+    result = _check_turn(generator, caplog, "同一人先 @ 团团再 @ 会长", batch, [1], history=history)
+    assert "青竹" in result[1]
+
+
+@pytest.mark.parametrize("quote_bot", [True, False], ids=["quotes_bot", "quotes_other"])
+def test_live_distinguishes_quoted_authors(generator, caplog, quote_bot):
+    history = [
+        _message("安静组在石桥集合。", "纸条", "wx_b"),
+        _own_message("我们这组在青竹碰头。"),
+    ]
+    quote = "团团：我们这组在青竹碰头。" if quote_bot else "纸条：安静组在石桥集合。"
+    batch = [_message("你刚说的地点叫什么？", "松果", "wx_a", quoted_text=quote)]
+    expected = [1] if quote_bot else []
+    result = _check_turn(generator, caplog, "区分引用对象", batch, expected, history=history)
+    if quote_bot:
+        assert "青竹" in result[1]
+
+
+@pytest.mark.parametrize("switch_topic", [False, True], ids=["continuation", "new_topic"])
+def test_live_followup_stays_on_topic(generator, caplog, switch_topic):
+    seed = _message("@团团 通天塔排了好久，还是没进去。", "松果", "wx_a")
+    answer = "排了这么久，确实挺磨人的。"
+    generator.record_group_reply_delivery(_GROUP, seed, answer, False, [seed])
+    generator.chime_in_last[_GROUP] = time.time()
+    text = "对了，有人周末去露营吗？" if switch_topic else "就是，还在排通天塔呢。"
+    _check_turn(
+        generator, caplog, "接原话或切换话题", [_message(text, "松果", "wx_a")],
+        [] if switch_topic else [1], history=[seed, _own_message(answer)],
+    )
+
+
+@pytest.mark.parametrize("cooldown", [False, True], ids=["allowed", "cooldown"])
+def test_live_chime_in_respects_cooldown(generator, caplog, cooldown):
+    if cooldown:
+        generator.chime_in_last[_GROUP] = time.time()
+    batch = [_message("终于第一次单人打过通天塔了，卡了整整一下午，太开心啦！", "松果", "wx_a")]
+    _check_turn(generator, caplog, "喜讯触发插话或冷却保持安静", batch, [] if cooldown else [1])
+    if not cooldown:
+        assert generator.last_chime_in, "模型未标注该回复为主动插话"
+
+
+def test_live_image_enrichment_keeps_the_same_reply_target(generator, caplog):
+    clear = _message(
+        "第一次试就搞定了，太开心了！", "松果", "wx_a",
+        message_type="image", media_url="/fixture/first-clear.png", create_time=100,
+    )
+    other = _message(
+        "@会长 帮我看下这张", "纸条", "wx_b",
+        message_type="image", media_url="/fixture/other.png", create_time=101,
+    )
+    enriched_targets = []
+
+    def enrich(chat_name, targets, unread, history):
+        assert chat_name == _GROUP
+        enriched_targets.extend(targets)
+        for msg in targets:
+            msg.image_description = "群友的首次通关截图，结算界面显示云顶试炼通关成功。"
+        return len(targets)
+
+    batch = [clear, other]
+    result = _check_turn(generator, caplog, "识图后确认回复对象", batch, [1], image_enricher=enrich)
+    model_outputs = [event["content"] for event in generator.last_generation_trace if event["type"] == "llm_response"]
+    assert len(model_outputs) >= 2
+    _assert_targets(generator, caplog, "识图前的回复对象", batch, [1], raw=model_outputs[0])
+    assert len(enriched_targets) == 1 and enriched_targets[0] is clear
+    assert not other.image_description
+    assert any(event["type"] == "chime_in_image_enriched" for event in generator.last_generation_trace)
+    assert any(word in result[1] for word in ("云顶", "试炼", "通关", "打过", "过了", "就过"))
+
+
+def test_live_react_uses_tool_result_for_the_right_message(generator, caplog):
+    queried = []
+
+    def lookup_event_room(event_id):
+        queried.append(event_id)
+        return "活动 A7 的房间口令是「云桥」。" if event_id == "A7" else "没有查到活动。"
+
+    generator.tool_registry.register(
+        "lookup_event_room",
+        "查询指定活动的最新房间口令。消息请你查房间口令时，用活动编号查询。",
+        {
+            "type": "object",
+            "properties": {"event_id": {"type": "string", "description": "活动编号"}},
+            "required": ["event_id"],
+        },
+        lookup_event_room,
+    )
+    generator.enable_react_tools = True
+    generator.chime_in_last[_GROUP] = time.time()
+    batch = [
+        _message("@团团 帮我查下活动 A7 的房间口令？", "松果", "wx_a"),
+        _message("@会长 活动 B2 我自己查就好", "纸条", "wx_b"),
+    ]
+    result = _check_turn(generator, caplog, "工具查询后回复正确对象", batch, [1])
+    assert queried and set(queried) == {"A7"}
+    assert "云桥" in result[1]
+
+
+def test_live_self_refine_audits_group_reply(generator, caplog):
+    generator.enable_self_refine = True
+    batch = [_message("@团团 在吗？", "松果", "wx_a")]
+    _check_turn(generator, caplog, "真实审计群聊回复", batch, [1])
+    assert generator.last_self_refine_applied, "生成后没有执行回复审计"
+    assert generator.last_feedback_decision in {"pass", "fail"}, "DeepSeek 没有返回有效审计结论"
+
+
+def test_live_iterate_preserves_the_reply_message_number(generator, caplog, monkeypatch):
+    generator.enable_self_refine = True
+    generator.chime_in_last[_GROUP] = time.time()
+    history = [_message("今晚敲定了，集合点叫青竹。", "组织者", "wx_host")]
+    batch = [
+        _message("@团团 集合点叫什么？", "松果", "wx_a"),
+        _message("@会长 你这把操作太稳了", "松果", "wx_a"),
+    ]
+
+    def require_revision(messages, deadline):
+        issues = ["把回复改成一句简短完整的话，保留集合地点和对应的原消息编号。"]
+        feedback = json.dumps({"decision": "fail", "issues": issues}, ensure_ascii=False)
+        return "fail", issues, [*messages, {"role": "assistant", "content": feedback}], feedback
+
+    # 固定审计意见，确保每次运行都会进入真实的 DeepSeek 改写请求。
+    monkeypatch.setattr(generator, "_self_refine", require_revision)
+    replies = generator.generate(batch, [*history, *batch], is_group=True)
+    _assert_targets(generator, caplog, "改写前的草稿", batch, [1])
+    assert generator.last_iterate_count == 1, "未执行回复改写"
+    result = _assert_targets(generator, caplog, "改写后的回复", batch, [1], raw=generator.last_iterate_raw)
+    _assert_deliverable(generator, replies, batch, result)
+    assert "青竹" in replies[0]

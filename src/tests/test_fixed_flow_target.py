@@ -6,10 +6,11 @@ from src.models.base import ChatMessage, SenderType
 
 def test_only_active_target_or_quote_of_bot(monkeypatch):
     monkeypatch.setenv('BOT_NAME', '囡囡')
+    monkeypatch.setenv('BOT_AT_KEYWORD', '囡囡')
     now = [1000.0]
     tracker = FollowupTracker(now=lambda: now[0], randint=lambda a,b: 2)
-    tracker.threads = {'群': {'甲': [2, 1000]}}
-    tracker.keyword_targets = {'群': {'甲'}}
+    initial = ChatMessage(text='@囡囡 你好', sender='甲', sender_type=SenderType.OTHER, chat_name='群')
+    tracker.record('群', [initial], ['@甲 你好'])
     b = WeChatBot.__new__(WeChatBot)
     b.generator = Mock(followup=tracker)
     m = ChatMessage(text='符文怎么选', sender='甲', sender_type=SenderType.OTHER, chat_name='群')
@@ -32,8 +33,8 @@ def test_followup_keyword_takes_fixed_path_and_consumes_round(monkeypatch):
     from src.models.base import ActionResult
     monkeypatch.setenv('BOT_AT_KEYWORD', '囡囡')
     tracker = FollowupTracker(now=lambda: 1000, randint=lambda a,b: 2)
-    tracker.threads = {'群': {'甲': [2, 1000]}}
-    tracker.keyword_targets = {'群': {'甲'}}
+    initial = ChatMessage(text='@囡囡 你好', sender='甲', sender_type=SenderType.OTHER, chat_name='群')
+    tracker.record('群', [initial], ['@甲 你好'])
     b = WeChatBot.__new__(WeChatBot)
     b.generator = Mock(followup=tracker)
     b.global_store = Mock(chats={})

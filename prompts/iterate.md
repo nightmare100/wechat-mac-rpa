@@ -13,6 +13,7 @@
   <output_schema>{"replies":["修改后的回复1","修改后的回复2"]}</output_schema>
   <output_rules>
     <rule>回复条数遵守当前人设约定（不超过上限）。</rule>
+    <rule>群聊保留 reply_to，每个序号对应实际回应的 unread 消息。删除或调整 replies 时同步删除或调整对应序号。</rule>
     <rule>只输出一个合法 JSON 对象，不输出其他文字。</rule>
   </output_rules>
 </reply_revision>

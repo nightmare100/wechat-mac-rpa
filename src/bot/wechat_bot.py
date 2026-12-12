@@ -5,6 +5,7 @@ import logging as _logging
 import os
 import random
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -38,6 +39,19 @@ BURST_QUIET_SECONDS = 10  # 群里没 @ 我的消息：最新一条出现后这�
 BURST_MAX_WAIT_SECONDS = 90  # 最早一条出现后最多等这么久，一直有人说话也照回
 
 
+@dataclass(frozen=True)
+class _PendingReplyText:
+    text: str
+    source: ChatMessage
+    chime_in: bool
+
+
+@dataclass
+class _GroupReplyRetry:
+    pending: list[_PendingReplyText]
+    delivered: dict[int, list[str]]
+
+
 def _raw_with_thinking(raw_response: str, thinking: str) -> str:
     """将思考过程合并到 raw_response 前，前端可以直接展示。"""
     if not thinking:
@@ -57,14 +71,12 @@ def _try_create_openclaw_client():
 
 class WeChatBot:
     def _fixed_flow_addressed(self, chat_name, message, history):
-        from src.reply.generator import _quotes_self, _same_person
+        from src.reply.generator import _quotes_self
         if _quotes_self(message, history):
             return True
         followup = getattr(self.generator, "followup", None)
-        candidates = followup.keyword_candidates(chat_name, history=history) if followup is not None else []
-        if not isinstance(candidates, (list, tuple)):
-            return False
-        return any(_same_person(message.sender, sender) for sender, _ in candidates)
+        allows = getattr(followup, "allows_keyword", None)
+        return callable(allows) and allows(chat_name, message, history) is True
 
     def _handle_fixed_flow(self, chat_name, messages, tick_id):
         state = self.global_store.chats.get(chat_name)
@@ -608,6 +620,7 @@ class WeChatBot:
         self._consecutive_send_failures: int = 0
         self._chat_send_failures: dict[str, int] = {}
         self._chat_send_backoff_until: dict[str, float] = {}
+        self._group_reply_retries: dict[tuple[str, Optional[str]], _GroupReplyRetry] = {}
         self._send_retry_limit: int = self._parse_non_negative_int_env("BOT_SEND_RETRY_LIMIT", 3)
         self._max_consecutive_send_failures: int = self._parse_non_negative_int_env(
             "BOT_MAX_CONSECUTIVE_SEND_FAILURES", 5
@@ -869,7 +882,10 @@ class WeChatBot:
                     ),
                 )
 
+            retry_key = (chat_name, result.chatroom_id)
+            group_retries = getattr(self, "_group_reply_retries", {})
             if not unreplied:
+                group_retries.pop(retry_key, None)
                 self.logger.log_decision(tick_id, should_reply=False, reason="无未回复消息", latest_text="")
                 self.debug_logger.log_action("none", action_input="", success=False, error="无未回复消息")
                 # 当前聊天无未回复消息，尝试切换到其他未读聊天
@@ -902,6 +918,7 @@ class WeChatBot:
 
             # 静默模式：非白名单聊天直接跳过 LLM，不生成回复
             if self.sender.silent_mode and not self.sender.in_silent_whitelist(chat_name):
+                group_retries.pop(retry_key, None)
                 skip_reason = f"静默模式非白名单，跳过 LLM: {chat_name}"
                 self.logger.log_decision(
                     tick_id, should_reply=False, reason=skip_reason,
@@ -919,6 +936,7 @@ class WeChatBot:
 
             # 免回复聊天无需调用 LLM；标记为已处理，避免每轮重复消耗。
             if chat_name in {_normalize_chat_name(c) for c in self.no_reply_chats}:
+                group_retries.pop(retry_key, None)
                 skip_reason = f"当前聊天 '{chat_name}' 在免回复列表中"
                 self.logger.log_decision(
                     tick_id, should_reply=False, reason=skip_reason,
@@ -930,6 +948,11 @@ class WeChatBot:
                 switch_target = self._try_switch_to_unread_chat(result)
                 if switch_target:
                     self.debug_logger.log_action("switch", action_input=switch_target, success=True)
+                return
+
+            retry = group_retries.get(retry_key) if is_group else None
+            if retry is not None:
+                self._retry_group_replies(retry_key, retry, state.messages, tick_id)
                 return
 
             # 答应朧月上线后的静默期：只放行朧月 @ 囡囡的消息，其余标记已处理、不回复
@@ -1033,8 +1056,11 @@ class WeChatBot:
                 all_messages,
                 is_group=is_group,
                 tick_id=tick_id,
+                enable_unread_dedup=False if getattr(self, "_chat_send_failures", {}).get(chat_name) else None,
                 chime_in_image_enricher=self._enrich_chime_in_images if is_group else None,
             )
+            unresolved_mentions = getattr(self.generator, "last_unresolved_mentions", None)
+            unresolved_ids = {id(msg) for msg in unresolved_mentions} if isinstance(unresolved_mentions, list) else set()
             t_gen_ms = (time.time() - t_gen_start) * 1000
             self.logger.info(f"[Perf][Tick] LLM generate total={t_gen_ms:.0f}ms replies={len(replies)}")
             reply_text = " | ".join(replies) if replies else ""
@@ -1177,25 +1203,34 @@ class WeChatBot:
                     return
                 # LLM 返回空 replies = 判断无需回复（群聊没@我/纯表情包等），
                 # 属正常决策。补明确日志，避免被误读为"漏回"。
-                no_reply_reason = (
-                    "主动插话冷却中，丢弃" if getattr(self.generator, "last_chime_in_dropped", False) is True
-                    else "LLM 判断无需回复"
-                )
+                if unresolved_ids:
+                    no_reply_reason = "回复编号无效，保留明确 @ 的消息"
+                elif getattr(self.generator, "last_chime_in_dropped", False) is True:
+                    no_reply_reason = "主动插话冷却中，丢弃"
+                else:
+                    no_reply_reason = "LLM 判断无需回复"
                 self.logger.log_decision(
                     tick_id, should_reply=False,
-                    reason=f"{no_reply_reason} (未读 {len(unreplied)} 条，均已处理)",
+                    reason=f"{no_reply_reason} (未读 {len(unreplied)} 条，保留 {len(unresolved_ids)} 条)",
                     latest_text=unreplied[-1].text if unreplied else ""
                 )
-                self.debug_logger.log_action("none", action_input="", success=False, error="LLM 判断无需回复")
+                self.debug_logger.log_action("none", action_input="", success=False, error=no_reply_reason)
                 # 即使不回复，也标记为已处理，避免下一轮又当成未读
                 for msg in to_reply:
-                    self.global_store.mark_replied(chat_name, msg, "(未回复)")
+                    if id(msg) not in unresolved_ids:
+                        self.global_store.mark_replied(chat_name, msg, "(未回复)")
                 return
 
             # 回复语音：命中时语音替代整批文字；dry_run 只记日志；失败改发同样的文字
             send_failed = False
+            failed_reply_index = None
             send_skipped = False  # 静默模式跳过（非真实失败），应视为已处理避免卡循环
             sent_replies = []
+            confirmed_replies: dict[int, str] = {}
+            resolved_sources = getattr(self.generator, "last_reply_source_messages", None)
+            if not isinstance(resolved_sources, list) or len(resolved_sources) != len(replies):
+                resolved_sources = None
+            record_reply_sent = getattr(self.generator, "record_reply_sent", None)
             voiced = False
             voice_allowed = (
                 self.voice_policy is not None
@@ -1204,7 +1239,9 @@ class WeChatBot:
             )
             decision = None
             voice_target_msg = to_reply[-1] if to_reply else None
-            if to_reply:
+            if resolved_sources:
+                voice_target_msg = resolved_sources[0]
+            elif to_reply:
                 _rtargets = getattr(self.generator, "last_reply_targets", None) or []
                 if _rtargets and _rtargets[0] and getattr(self, "relationship_engine", None) is not None:
                     matched_voice_msg = self.relationship_engine._reply_target_msg(
@@ -1245,6 +1282,10 @@ class WeChatBot:
                         tagged = f"[语音] {decision.text}"
                         replies = [tagged]
                         sent_replies.append(tagged)
+                        if voice_result.success and not voice_result.skipped:
+                            confirmed_replies[0] = tagged
+                            if callable(record_reply_sent):
+                                record_reply_sent(0, decision.text)
                         self.logger.log_send(tick_id, success=True, text=tagged)
                         self.debug_logger.log_action("send", action_input=tagged, success=True)
                         chat_state = self.global_store.chats.get(chat_name)
@@ -1300,6 +1341,10 @@ class WeChatBot:
                         sticker_sent = True
                         tagged = f"[表情包: {sticker_decision.tag}]"
                         sent_replies.append(tagged)
+                        if not img_result.skipped:
+                            confirmed_replies[0] = tagged
+                            if callable(record_reply_sent):
+                                record_reply_sent(0, tagged)
                         self.logger.log_send(tick_id, success=True, text=tagged)
                         self.debug_logger.log_action("send", action_input=tagged, success=True)
                         chat_state = self.global_store.chats.get(chat_name)
@@ -1318,33 +1363,21 @@ class WeChatBot:
                         self.logger.warning("[StickerReply] 替代模式发图失败，回退发文字: %s", img_result.error)
 
             for i, reply in enumerate([] if (voiced or sticker_replaced or send_skipped) else replies):
-                action_result = self._send_text(chat_name, reply)
+                action_result = self._send_reply_text(chat_name, reply, tick_id)
                 if action_result.success:
                     sent_replies.append(reply)
-                    self.logger.log_send(tick_id, success=True, text=reply)
-                    self.debug_logger.log_action("send", action_input=reply, success=True)
-                    # Bot 自己发的消息不直接进 history，放入 pending 等感知层确认
-                    self_msg = ChatMessage(
-                        text=reply, sender="自己", sender_type=SenderType.SELF,
-                        chat_name=chat_name, replied=True, reply_text=reply,
-                        reply_time=time.time(), message_type="text"
-                    )
-                    chat_state = self.global_store.chats.get(chat_name)
-                    if chat_state is not None:
-                        chat_state.pending_self_messages.append(self_msg)
-                        self.logger.info("[Pending] %s 记录 pending self 消息 (pending 队列长度=%d): %.60s",
-                                             chat_name, len(chat_state.pending_self_messages), reply)
+                    if not action_result.skipped:
+                        confirmed_replies[i] = reply
+                        if callable(record_reply_sent):
+                            record_reply_sent(i, reply)
                 elif action_result.skipped:
                     # 静默模式主动跳过（非白名单聊天）：不真实发送，但视为已处理，
                     # mark_replied 避免该聊天因"未回复"反复重试占满轮询、挡住白名单群。
-                    self.logger.log_send(tick_id, success=False, text=reply, error=action_result.error)
-                    self.debug_logger.log_action("send", action_input=reply, success=False, error=action_result.error or "")
                     send_skipped = True
                     break
                 else:
-                    self.logger.log_send(tick_id, success=False, text=reply, error=action_result.error)
-                    self.debug_logger.log_action("send", action_input=reply, success=False, error=action_result.error or "")
                     send_failed = True
+                    failed_reply_index = i
                     break
                 if i < len(replies) - 1:
                     time.sleep(1.5)
@@ -1391,53 +1424,20 @@ class WeChatBot:
                 )
             if sent_replies and getattr(self.generator, "last_go_online", False):
                 self._start_online_silence(chat_name, to_reply)
-            if sent_replies and getattr(self, "relationship_engine", None) is not None:
-                try:
-                    chatroom_id = next(
-                        (getattr(m, "chatroom_id", None) for m in to_reply if getattr(m, "chatroom_id", None)),
-                        None,
-                    )
-                    reply_targets = getattr(self.generator, "last_reply_targets", None)
-                    negative_handled = self.relationship_engine.record_replies(
-                        chat_name,
-                        to_reply,
-                        sent_replies,
-                        chatroom_id=chatroom_id,
-                        reply_targets=reply_targets,
-                    )
-                    rel_eval = getattr(self, "relationship_evaluator", None)
-                    rel_eval_allowed = rel_eval is not None and (
-                        not is_group
-                        or self._group_feature_enabled(
-                            chat_name, "relationship_evaluator", self._relationship_evaluator_global_enabled()
-                        )
-                    )
-                    if rel_eval_allowed:
-                        rel_eval.enqueue_replies(
-                            chat_name,
-                            to_reply,
-                            sent_replies,
-                            chatroom_id=chatroom_id,
-                            reply_targets=reply_targets,
-                            skip_user_keys=negative_handled,
-                        )
-                    mood_engine = getattr(self, "mood_engine", None)
-                    if mood_engine is not None:
-                        from src.reply.relationship_store import make_chat_key, make_user_key
-                        m_ckey = make_chat_key(chat_name, chatroom_id)
-                        mood_engine.record_bot_reply(m_ckey)
-                        for (neg_ckey, neg_ukey), neg_event in negative_handled.items():
-                            mood_engine.apply_event(
-                                neg_ckey, neg_event, user_key=neg_ukey, summary="越界要求触发拒绝"
-                            )
-                        if voiced and decision is not None and decision.mood:
-                            m_ukey = (
-                                make_user_key(voice_target_msg.sender, getattr(voice_target_msg, "sender_wxid", None))
-                                if voice_target_msg else None
-                            )
-                            mood_engine.apply_voice_mood(m_ckey, decision.mood, user_key=m_ukey)
-                except Exception as e:
-                    self.logger.warning("[Relationship] 记录互动失败: %s", e)
+            if sent_replies:
+                chatroom_id = next((m.chatroom_id for m in to_reply if m.chatroom_id), None)
+                relationship_replies = sent_replies
+                relationship_sources = None
+                if resolved_sources is not None:
+                    relationship_replies = list(confirmed_replies.values())
+                    relationship_sources = [resolved_sources[i] for i in confirmed_replies]
+                self._record_reply_relationships(
+                    chat_name, is_group, to_reply, relationship_replies,
+                    chatroom_id=chatroom_id, reply_targets=getattr(self.generator, "last_reply_targets", None),
+                    reply_source_messages=relationship_sources,
+                    voice_mood=decision.mood if voiced and decision is not None else None,
+                    voice_target=voice_target_msg,
+                )
 
             self._update_tick_send_result(
                 tick_id,
@@ -1445,12 +1445,33 @@ class WeChatBot:
                 success=not send_failed and not send_skipped and len(sent_replies) >= len(replies),
             )
 
-            # 首条真实发送失败时保留未处理以便重试；若已有部分发送成功，则整批结束，
-            # 避免下一轮再次发送前面已经送达的回复。
-            # 静默跳过 mark_replied：本就不打算发，不卡循环让 bot 能轮到其他聊天。
-            # 注意：这里标记的是本轮所有 unreplied（不只是 to_reply），
-            # 因为 bot 已经看过并决策过，不需要反复处理。
-            if not send_failed or sent_replies:
+            if resolved_sources is not None:
+                delivered_by_message: dict[int, list[str]] = {}
+                for index, text in confirmed_replies.items():
+                    delivered_by_message.setdefault(id(resolved_sources[index]), []).append(text)
+                pending = []
+                if failed_reply_index is not None:
+                    pending = [
+                        _PendingReplyText(replies[i], resolved_sources[i], self.generator.pending_reply_is_chime_in(i))
+                        for i in range(failed_reply_index, len(replies))
+                    ]
+                    self._group_reply_retries[retry_key] = _GroupReplyRetry(pending, delivered_by_message)
+                pending_ids = {id(item.source) for item in pending}
+                for msg in unreplied:
+                    key = id(msg)
+                    if key in pending_ids or key in unresolved_ids:
+                        continue
+                    delivered = delivered_by_message.get(key, [])
+                    if delivered or not send_failed:
+                        self.global_store.mark_replied(chat_name, msg, " | ".join(delivered))
+                if confirmed_replies:
+                    self._record_send_outcome(
+                        chat_name, succeeded=True, send_failed=False, unreplied=[],
+                    )
+                if pending and self._record_send_outcome(chat_name, succeeded=False, send_failed=True, unreplied=[]):
+                    self._finish_group_reply_retry(retry_key, self._group_reply_retries[retry_key])
+            elif not send_failed or sent_replies:
+                # 私聊及没有来源映射的旧入口，按原批次收尾，避免重复发送已送达的内容。
                 if sent_replies and not send_skipped:
                     self._record_send_outcome(
                         chat_name, succeeded=True, send_failed=False, unreplied=unreplied
@@ -1521,6 +1542,99 @@ class WeChatBot:
             self.global_store.save()
         except Exception as e:
             self.logger.warning(f"保存全局状态失败: {e}")
+
+    def _send_reply_text(self, chat_name: str, text: str, tick_id: int) -> ActionResult:
+        result = self._send_text(chat_name, text)
+        self.logger.log_send(tick_id, success=result.success, text=text, error=result.error)
+        self.debug_logger.log_action("send", action_input=text, success=result.success, error=result.error or "")
+        if result.success and not result.skipped:
+            state = self.global_store.chats.get(chat_name)
+            if state is not None:
+                state.pending_self_messages.append(ChatMessage(
+                    text=text, sender="自己", sender_type=SenderType.SELF, chat_name=chat_name,
+                    replied=True, reply_text=text, reply_time=time.time(), message_type="text",
+                ))
+        return result
+
+    def _finish_group_reply_retry(self, key: tuple[str, Optional[str]], retry: _GroupReplyRetry) -> None:
+        self._group_reply_retries.pop(key, None)
+        remaining = {id(item.source): item.source for item in retry.pending}
+        for source_id, msg in remaining.items():
+            self.global_store.mark_replied(key[0], msg, " | ".join(retry.delivered.get(source_id, [])))
+
+    def _retry_group_replies(
+        self, key: tuple[str, Optional[str]], retry: _GroupReplyRetry, history: list[ChatMessage], tick_id: int,
+    ) -> None:
+        chat_name, chatroom_id = key
+        if self._in_send_backoff(chat_name):
+            self.logger.info("[ReplyRetry] '%s' 发送失败退避中", chat_name)
+            return
+
+        sent = []
+        while retry.pending:
+            item = retry.pending[0]
+            result = self._send_reply_text(chat_name, item.text, tick_id)
+            if not result.success or result.skipped:
+                break
+            retry.pending.pop(0)
+            sent.append(item)
+            self.generator.record_group_reply_delivery(chat_name, item.source, item.text, item.chime_in, history)
+            delivered = retry.delivered.setdefault(id(item.source), [])
+            delivered.append(item.text)
+            if all(other.source is not item.source for other in retry.pending):
+                self.global_store.mark_replied(chat_name, item.source, " | ".join(delivered))
+            if retry.pending:
+                time.sleep(1.5)
+
+        if sent:
+            self._record_send_outcome(chat_name, succeeded=True, send_failed=False, unreplied=[])
+            sources = [item.source for item in sent]
+            self._record_reply_relationships(
+                chat_name, True, sources, [item.text for item in sent],
+                chatroom_id=chatroom_id, reply_source_messages=sources,
+            )
+        if not retry.pending or result.skipped:
+            self._finish_group_reply_retry(key, retry)
+        elif self._record_send_outcome(chat_name, succeeded=False, send_failed=True, unreplied=[]):
+            self._finish_group_reply_retry(key, retry)
+
+    def _record_reply_relationships(
+        self, chat_name: str, is_group: bool, messages: list[ChatMessage], replies: list[str],
+        *, chatroom_id: Optional[str] = None, reply_targets: Optional[list[Optional[str]]] = None,
+        reply_source_messages: Optional[list[ChatMessage]] = None, voice_mood: Optional[str] = None,
+        voice_target: Optional[ChatMessage] = None,
+    ) -> None:
+        relationship_engine = getattr(self, "relationship_engine", None)
+        if relationship_engine is None:
+            return
+        try:
+            negative_handled = relationship_engine.record_replies(
+                chat_name, messages, replies, chatroom_id=chatroom_id, reply_targets=reply_targets,
+                reply_source_messages=reply_source_messages,
+            )
+            evaluator = getattr(self, "relationship_evaluator", None)
+            if evaluator is not None and (
+                not is_group or self._group_feature_enabled(
+                    chat_name, "relationship_evaluator", self._relationship_evaluator_global_enabled()
+                )
+            ):
+                evaluator.enqueue_replies(
+                    chat_name, messages, replies, chatroom_id=chatroom_id, reply_targets=reply_targets,
+                    skip_user_keys=negative_handled, reply_source_messages=reply_source_messages,
+                )
+            mood_engine = getattr(self, "mood_engine", None)
+            if mood_engine is not None:
+                from src.reply.relationship_store import make_chat_key, make_user_key
+
+                chat_key = make_chat_key(chat_name, chatroom_id)
+                mood_engine.record_bot_reply(chat_key)
+                for (event_chat, user_key), event in negative_handled.items():
+                    mood_engine.apply_event(event_chat, event, user_key=user_key, summary="越界要求触发拒绝")
+                if voice_mood:
+                    user_key = make_user_key(voice_target.sender, voice_target.sender_wxid) if voice_target else None
+                    mood_engine.apply_voice_mood(chat_key, voice_mood, user_key=user_key)
+        except Exception as exc:
+            self.logger.warning("[Relationship] 记录互动失败: %s", exc)
 
     def _update_tick_send_result(self, tick_id: int, replies_sent: list[str], success: bool) -> None:
         """用实际发送结果修正生成阶段预写的 tick 日志。"""
