@@ -5,6 +5,9 @@
 不再直接依赖 subprocess.run。
 """
 
+from collections import Counter
+from unittest.mock import Mock
+
 import pytest
 
 from src.action.message_sender import WeChatMessageSender
@@ -91,7 +94,8 @@ class TestPasteVerification:
     def test_paste_verification_success(self):
         """paste 验证通过，直接发送，无需重试"""
         automation = MockSystemAutomation(pasted_texts=["测试消息"])
-        sender = WeChatMessageSender(automation=automation)
+        snapshot = Mock(side_effect=[Counter(), Counter({1: 1})])
+        sender = WeChatMessageSender(automation=automation, outgoing_text_snapshot=snapshot)
 
         result = sender.send("测试消息")
 
@@ -104,7 +108,8 @@ class TestPasteVerification:
     def test_paste_verification_fail_then_retry(self):
         """paste 验证失败，重试后成功"""
         automation = MockSystemAutomation(pasted_texts=["", "测试消息"])
-        sender = WeChatMessageSender(automation=automation)
+        snapshot = Mock(side_effect=[Counter(), Counter({1: 1})])
+        sender = WeChatMessageSender(automation=automation, outgoing_text_snapshot=snapshot)
 
         result = sender.send("测试消息")
 
@@ -154,3 +159,51 @@ class TestPasteVerification:
 
         assert sender.in_silent_whitelist("柚子群 (12)") is True
         assert sender.in_silent_whitelist("旧柚子群备份") is False
+
+    def test_return_without_a_new_outgoing_message_is_unconfirmed(self, monkeypatch):
+        monkeypatch.setattr("src.action.message_sender.time.sleep", Mock())
+        automation = MockSystemAutomation(pasted_texts=["在呀"])
+        existing = Counter({("local", 1): 1})
+        snapshot = Mock(return_value=existing)
+        sender = WeChatMessageSender(automation=automation, outgoing_text_snapshot=snapshot)
+        press_return = Mock(return_value=(0, ""))
+        monkeypatch.setattr(sender, "_send_return", press_return)
+
+        first = sender.send("在呀", chat_name="甲群")
+
+        assert not first.success and "尚未确认" in first.error
+        press_return.assert_called_once()
+        snapshot.return_value = Counter({("local", 1): 1, ("local", 2): 1})
+
+        resumed = sender.send("在呀", chat_name="甲群", receipt=first.text_receipt)
+
+        assert resumed.success and resumed.sent_at is not None
+        press_return.assert_called_once()
+
+    def test_late_confirmation_during_retry_prevents_a_second_return(self, monkeypatch):
+        monkeypatch.setattr("src.action.message_sender.time.sleep", Mock())
+        clock = [10.0]
+        monkeypatch.setattr("src.action.message_sender.time.monotonic", lambda: clock[0])
+        automation = MockSystemAutomation(pasted_texts=["在呀", "原始剪贴板", "在呀"])
+        snapshot = Mock(return_value=Counter())
+        sender = WeChatMessageSender(automation=automation, outgoing_text_snapshot=snapshot)
+        press_return = Mock(return_value=(0, ""))
+        monkeypatch.setattr(sender, "_send_return", press_return)
+        first = sender.send("在呀", chat_name="甲群")
+        assert not first.success
+        clock[0] += 16
+        snapshot.side_effect = [Counter(), Counter({("local", 2): 1})]
+
+        assert sender.send("在呀", chat_name="甲群", receipt=first.text_receipt).success
+        press_return.assert_called_once()
+
+    def test_missing_confirmation_source_blocks_return(self, monkeypatch):
+        monkeypatch.setattr("src.action.message_sender.time.sleep", Mock())
+        automation = MockSystemAutomation(pasted_texts=["在呀"])
+        snapshot = Mock(side_effect=RuntimeError("读取失败"))
+        sender = WeChatMessageSender(automation=automation, outgoing_text_snapshot=snapshot)
+        press_return = Mock()
+        monkeypatch.setattr(sender, "_send_return", press_return)
+
+        assert not sender.send("在呀", chat_name="甲群").success
+        press_return.assert_not_called()

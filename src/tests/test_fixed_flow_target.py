@@ -39,6 +39,7 @@ def test_followup_keyword_takes_fixed_path_and_consumes_round(monkeypatch):
     b.generator = Mock(followup=tracker)
     b.global_store = Mock(chats={})
     b.fixed_flow = FixedFlow(('符文',))
+    b._fixed_flow_receipts = {}
     monkeypatch.setattr(FixedFlow, 'reply', lambda self, message, keyword: '符文攻略 https://archero2hub.com/zh/rune')
     b._send_text = Mock(return_value=ActionResult(success=True))
     b.logger = Mock()

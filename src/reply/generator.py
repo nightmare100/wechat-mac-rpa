@@ -253,15 +253,31 @@ def _topic_text(text: str) -> str:
 
 
 @dataclass(frozen=True)
+class _FollowupReply:
+    text: str
+    sent_at: float
+    seen_through: ChatMessage
+
+
+@dataclass(frozen=True)
+class _FollowupAnchor:
+    source: ChatMessage
+    source_text: str
+    replies: Tuple[_FollowupReply, ...]
+
+    @property
+    def prompt_reply(self) -> str:
+        return "\n".join(reply.text[:360] for reply in self.replies)
+
+
+@dataclass(frozen=True)
 class _FollowupWindow:
     nickname: str
     remaining: int
     opened_at: float
     ttl: float
-    topic: str
     keyword_allowed: bool
-    source_text: str
-    reply_text: str
+    anchors: Tuple[_FollowupAnchor, ...]
 
 
 @dataclass(frozen=True)
@@ -315,11 +331,40 @@ class FollowupTracker:
     def allows_keyword(self, chat: str, message: ChatMessage, history: List[ChatMessage]) -> bool:
         active = self._active_windows(chat, history)
         window = active.get(self._find(active, _sender_key(message)))
-        return bool(window and window.keyword_allowed)
+        if not window or not window.keyword_allowed:
+            return False
+        positions = {id(item): i for i, item in enumerate(history)}
+        return self._visible_anchor(window, message, history, positions) is not None
+
+    @staticmethod
+    def _visible_anchor(
+        window: _FollowupWindow, msg: ChatMessage, history: List[ChatMessage], positions: Dict[int, int],
+    ) -> Optional[_FollowupAnchor]:
+        position = positions.get(id(msg), len(history))
+        visible_anchors = []
+        for anchor in window.anchors:
+            visible = []
+            for reply in anchor.replies:
+                if position <= positions.get(id(reply.seen_through), -1):
+                    break
+                if msg.create_time:
+                    second = int(reply.sent_at)
+                    if msg.create_time < second:
+                        break
+                    # TraceMemo 只有秒级时间，同秒时按已观测到的发送顺序判断。
+                    if msg.create_time == second and not any(
+                        item.sender_type == SenderType.SELF and item.create_time == second and item.text == reply.text
+                        for item in history[:position]
+                    ):
+                        break
+                visible.append(reply)
+            if visible and visible[-1].sent_at >= window.opened_at:
+                visible_anchors.append(replace(anchor, replies=tuple(visible)))
+        return max(reversed(visible_anchors), key=lambda anchor: anchor.replies[-1].sent_at, default=None)
 
     def message_candidates(
         self, chat: str, messages: List[ChatMessage], history: List[ChatMessage],
-    ) -> Dict[int, _FollowupWindow]:
+    ) -> Dict[int, _FollowupAnchor]:
         if not messages:
             return {}
         candidates = self._active_windows(chat, history)
@@ -332,9 +377,14 @@ class FollowupTracker:
             _sender_key(m) for m in [*recent, *messages]
             if m.sender_type == SenderType.OTHER and m.message_type == "image"
         }
+        positions = {id(msg): i for i, msg in enumerate(history)}
         result = {}
+        bot_name = os.environ.get("BOT_NAME")
         for msg in messages:
             text = (msg.text or "").strip()
+            mention = _leading_mention(text, bot_name)
+            if mention:
+                text = text[mention.end():]
             if msg.message_type not in ("text", "") or not text or _NEW_TOPIC_RE.match(text):
                 continue
             if _is_other_directed(msg, history):
@@ -342,57 +392,74 @@ class FollowupTracker:
             entry = candidates.get(self._find(candidates, _sender_key(msg)))
             if entry is None:
                 continue
+            anchor = self._visible_anchor(entry, msg, history, positions)
+            if anchor is None:
+                continue
             if _EXPLICIT_CONTINUATION_RE.match(text):
-                result[id(msg)] = entry
+                result[id(msg)] = anchor
                 continue
             if any(_same_sender_key(_sender_key(msg), author) for author in new_images):
                 continue
-            anchor = entry.topic
+            source_text = anchor.source_text if anchor.source.message_type in ("text", "") else ""
+            anchor_topic = _topic_text(source_text) + " " + _topic_text(" ".join(reply.text for reply in anchor.replies))
             topic = _topic_text(text)
             if _CONTINUATION_OPENER_RE.match(text) or (
-                anchor and SequenceMatcher(None, topic, anchor).find_longest_match().size >= 3
-            ) or (len(topic) >= 4 and topic[:2] in anchor and topic[:2] not in {"这个", "那个", "今天", "可以"}):
-                result[id(msg)] = entry
+                SequenceMatcher(None, topic, anchor_topic).find_longest_match().size >= 3
+            ) or (len(topic) >= 4 and topic[:2] in anchor_topic and topic[:2] not in {"这个", "那个", "今天", "可以"}):
+                result[id(msg)] = anchor
         return result
 
     def record(self, chat: str, unreplied: List[ChatMessage], replies: List[str], fresh_targets=(),
-               history: Optional[List[ChatMessage]] = None) -> None:
+               history: Optional[List[ChatMessage]] = None, *, sent_at: Optional[float] = None) -> None:
         """Record already delivered replies, including replies from the fixed keyword flow."""
         for reply in replies:
             msgs = _reply_target_messages(reply, unreplied)
             if msgs:
                 fresh = any(_same_person(msgs[-1].sender, name) for name in fresh_targets)
-                self.record_delivered(chat, msgs, reply, fresh, history or [])
+                self.record_delivered(chat, msgs, reply, fresh, history or [], sent_at=sent_at)
 
     def record_delivered(
         self, chat: str, msgs: List[ChatMessage], reply: str, fresh: bool, history: List[ChatMessage],
+        *, sent_at: Optional[float] = None,
     ) -> None:
         sender = msgs[-1]
         identity = _sender_key(sender)
         windows = self.threads.setdefault(chat, {})
         key = self._find(windows, identity)
+        current = windows.get(key)
+        anchors = current.anchors if current else ()
+        source_text = (sender.image_description if sender.message_type == "image" else "") or sender.text
+        seen_through = history[-1] if history else sender
+        if sent_at is not None and seen_through.create_time and seen_through.create_time >= int(sent_at):
+            seen_through = next(
+                (m for m in reversed(history) if m.create_time and m.create_time < int(sent_at)), sender,
+            )
+        sent = _FollowupReply(reply, sent_at if sent_at is not None else self.now(), seen_through)
+        for previous in anchors:
+            if previous.source is sender and previous.source_text == source_text:
+                merged = replace(previous, replies=(*previous.replies, sent))
+                windows[key] = replace(current, anchors=(
+                    *(anchor for anchor in anchors if anchor is not previous), merged,
+                ))
+                return
+
         active = self._active_windows(chat, history).get(key)
         direct = any(m.is_at_me or is_at_bot(m.text) or _quotes_self(m, history) for m in msgs)
         triggered = direct or any(mentions_bot(m.text) and not _is_other_directed(m, history) for m in msgs)
-        source = " ".join(m.text or "" for m in msgs if m.message_type in ("text", ""))
-        topic = _topic_text(source) + " " + _topic_text(reply)
-        source_text = (sender.image_description if sender.message_type == "image" else "") or sender.text
+        anchor = _FollowupAnchor(sender, source_text, (sent,))
+        anchors = (*anchors[-2:], anchor)  # 一批最多三条回复，保留交错发送时仍可能补发的来源。
         if fresh or triggered:
             if key is not None:
                 del windows[key]
             assigned = self.randint(*(self.rounds if triggered else self.chime_rounds))
             if assigned > 0:
                 windows[identity] = _FollowupWindow(
-                    sender.sender, assigned, self.now(), self.ttl if triggered else self.chime_ttl, topic,
+                    sender.sender, assigned, sent.sent_at, self.ttl if triggered else self.chime_ttl,
                     direct or bool(active and active.keyword_allowed and not fresh),
-                    source_text, reply,
+                    anchors,
                 )
         elif active is not None:
-            if active.remaining == 1:
-                del windows[key]
-            else:
-                windows[key] = replace(active, remaining=active.remaining - 1, topic=topic,
-                                       source_text=source_text, reply_text=reply)
+            windows[key] = replace(active, remaining=active.remaining - 1, anchors=anchors)
 
 
 # 开头「哈哈」「嘿嘿」冷却：最近 N 条自己发的消息里有以它开头的，本次回复去掉开头的笑声
@@ -1267,6 +1334,7 @@ class ReplyGenerator:
         route_text = last_msg.text or last_msg.image_description or ""
         targets = {1: last_msg}
         indexed_messages = None
+        single_followup = None
         if is_group:
             routes, followups = self._group_reply_routes(chat_name, unreplied, all_messages)
             targets = {
@@ -1277,15 +1345,22 @@ class ReplyGenerator:
                 indexed_messages = {
                     index: self._message_element(
                         msg, index, False, reply_route=routes[id(msg)],
-                        followup=followups.get(id(msg)) if routes[id(msg)] == "followup" else None,
+                        followup=followups.get(id(msg)),
                     )
                     for index, msg in targets.items()
                 }
+            else:
+                single_followup = followups.get(id(last_msg))
         unread_ids = {id(msg) for msg in unreplied}
         prior = [m for m in all_messages if id(m) not in unread_ids]
         if not is_group:
             prior.extend(unreplied[:-1])
         context_msgs = [(m.sender, m.text) for m in prior if m.text][-3:]
+        if single_followup is not None:
+            context_msgs = [
+                (single_followup.source.sender, single_followup.source_text),
+                ("自己", single_followup.prompt_reply),
+            ]
         eligible_addresses = (
             self._group_reply_addresses(chat_name, targets, [*all_messages, *unreplied]) if is_group else {}
         )
@@ -1705,13 +1780,13 @@ class ReplyGenerator:
                 non_img_text.append(cleaned)
         return len("".join(non_img_text)) <= max_text_chars
 
-    def record_reply_sent(self, index: int, text: str) -> None:
+    def record_reply_sent(self, index: int, text: str, *, sent_at: Optional[float] = None) -> None:
         """Advance group conversation state once, after the sender confirms this reply."""
         pending = self._pending_group_replies.pop(index, None)
         if pending is None:
             return
         chat, reply, history = pending
-        self.record_group_reply_delivery(chat, reply.target, text, reply.chime_in, history)
+        self.record_group_reply_delivery(chat, reply.target, text, reply.chime_in, history, sent_at=sent_at)
 
     def pending_reply_is_chime_in(self, index: int) -> bool:
         pending = self._pending_group_replies.get(index)
@@ -1719,10 +1794,11 @@ class ReplyGenerator:
 
     def record_group_reply_delivery(
         self, chat: str, source: ChatMessage, text: str, chime_in: bool, history: List[ChatMessage],
+        *, sent_at: Optional[float] = None,
     ) -> None:
         if chime_in:
-            self.chime_in_last[chat] = time.time()
-        self.followup.record_delivered(chat, [source], text, chime_in, history)
+            self.chime_in_last[chat] = sent_at if sent_at is not None else time.time()
+        self.followup.record_delivered(chat, [source], text, chime_in, history, sent_at=sent_at)
 
     def _clear_batch_annotations(self) -> None:
         """Discard annotations whose associated reply may have been removed."""
@@ -1828,11 +1904,13 @@ class ReplyGenerator:
 
     def _group_reply_routes(
         self, chat_name: str, unread: List[ChatMessage], history: List[ChatMessage],
-    ) -> Tuple[Dict[int, str], Dict[int, _FollowupWindow]]:
+    ) -> Tuple[Dict[int, str], Dict[int, _FollowupAnchor]]:
         followups = self.followup.message_candidates(chat_name, unread, history)
         routes = {}
         for msg in unread:
             route = _explicit_reply_route(msg, history)
+            if (msg.quoted_text or "").strip():
+                followups.pop(id(msg), None)
             if route is None:
                 if _is_other_directed(msg, history):
                     route = "other"
@@ -2266,7 +2344,7 @@ class ReplyGenerator:
     @staticmethod
     def _message_element(m: ChatMessage, index: int, enable_timestamps: bool,
                          handled: Optional[bool] = None, *, member: Optional[int] = None,
-                         reply_route: Optional[str] = None, followup: Optional[_FollowupWindow] = None,
+                         reply_route: Optional[str] = None, followup: Optional[_FollowupAnchor] = None,
                          warm_reply_name: str = "") -> str:
         role = "self" if m.sender_type == SenderType.SELF else "other"
         attrs = [
@@ -2284,7 +2362,7 @@ class ReplyGenerator:
         if followup is not None:
             content += (
                 f"<followup_context><member_message>{xml_escape((followup.source_text or '')[:360])}</member_message>"
-                f"<bot_reply>{xml_escape(followup.reply_text[:360])}</bot_reply></followup_context>"
+                f"<bot_reply>{xml_escape(followup.prompt_reply)}</bot_reply></followup_context>"
             )
         if warm_reply_name:
             content += f"<warm_reply_name>{xml_escape(warm_reply_name)}</warm_reply_name>"
@@ -2491,7 +2569,7 @@ class ReplyGenerator:
                 reply_route = routes[id(m)]
             unread_items.append(self._message_element(
                 m, i, enable_timestamps, already_handled, member=member, reply_route=reply_route,
-                followup=followups.get(id(m)) if reply_route == "followup" else None,
+                followup=followups.get(id(m)) if reply_route != "other" else None,
                 warm_reply_name=warm_reply_names.get(id(m), ""),
             ))
         sections.append("<unread>\n" + "\n".join(unread_items) + "\n</unread>")
@@ -2523,7 +2601,9 @@ class ReplyGenerator:
                 'member 是本轮成员编号。不同 member 表示不同人，即使显示名相同也分别回应各自的问题。'
                 'reply_route 是程序对该条消息的判断：at 是 @ 我，quote 是引用我，named 是叫我，followup 是续聊。'
                 '前四类可以直接接话。other 保持安静。chime 只按主动插话条件判断。'
-                '同一个人连发也要选具体消息。followup_context 是这条消息对应的上一轮原话，用它确定指代和话题。'
+                '同一个人连发也要选具体消息。'
+                '只要所选消息带有 followup_context，就先用其中的 member_message 和 bot_reply 还原该成员的追问，at 和 named 也一样。'
+                'bot_reply 是已经发给该成员的正文；其他成员的地点、数字和口令各有归属。'
                 '按所选消息的语气回应，带 for_unread 的技能仅适用于列出的消息编号。</rule>'
             )
         if warm_reply_names:

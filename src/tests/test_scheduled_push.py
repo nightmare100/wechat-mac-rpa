@@ -1,12 +1,13 @@
 """定时推送：配置解析、到点判断、每天只发一次、失败重试、打开失败不发送。"""
 
 import json
+from collections import Counter
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from src.action.chat_opener import ChatOpener
 from src.bot.scheduled_push import ScheduledPusher, due_schedules, load_schedules, load_voice_plans, realize_voice_line
-from src.models.base import ActionResult
+from src.models.base import ActionResult, TextSendReceipt
 
 
 def _config(tmp_path, schedules):
@@ -124,6 +125,21 @@ def test_open_chat_failure_never_sends(tmp_path):
     pusher = _pusher(tmp_path, [{"time": "08:00", "messages": ["a"]}], open_chat=Mock(return_value=False), send=send)
     pusher.run_due(datetime(2026, 11, 3, 8, 0))
     send.assert_not_called()
+
+
+def test_retry_reuses_receipt_only_within_same_push(tmp_path):
+    receipt = TextSendReceipt("群", "早", 100, Counter(), 1.0, 100.5)
+    send = Mock(side_effect=[
+        ActionResult(success=False, text_receipt=receipt),
+        ActionResult(success=True),
+        ActionResult(success=True),
+    ])
+    pusher = _pusher(tmp_path, [{"time": "08:00", "messages": ["早"]}], send=send, groups=["群"])
+
+    pusher.run_due(datetime(2026, 11, 3, 8, 0))
+    pusher.run_due(datetime(2026, 11, 4, 8, 0))
+
+    assert send.call_args_list == [call("群", "早"), call("群", "早", receipt=receipt), call("群", "早")]
 
 
 def _opener(titles_sequence):

@@ -218,12 +218,13 @@ class TestReplyGenerator:
         named = ChatMessage("团团也去吗", "路人", SenderType.OTHER, "测试群")
         unread = [first_followup, unrelated, second_followup, second, new_topic, quote, others, named]
 
-        prompt = ET.fromstring(gen._build_user_prompt(unread, unread, is_group=True))
+        history = [first, second, *(msg for msg in unread if msg is not second)]
+        prompt = ET.fromstring(gen._build_user_prompt(unread, history, is_group=True))
         items = prompt.findall("./unread/message")
         assert [m.get("reply_route") for m in items] == [
             "followup", "chime", "followup", "at", "chime", "quote", "other", "named",
         ]
-        assert gen.direct_reply_triggers("测试群", unread, unread) == [
+        assert gen.direct_reply_triggers("测试群", unread, history) == [
             first_followup, second_followup, second, quote, named,
         ]
         assert [m.findtext("./followup_context/bot_reply") for m in items] == [
@@ -231,6 +232,24 @@ class TestReplyGenerator:
         ]
         assert items[0].findtext("./followup_context/member_message") == first.text
         assert items[2].findtext("./followup_context/member_message") == second.text
+
+    def test_explicit_at_keeps_its_matched_followup_context(self, monkeypatch):
+        monkeypatch.setenv("BOT_NAME", "团团")
+        monkeypatch.setenv("BOT_AT_KEYWORD", "团团")
+        gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)
+        prior = ChatMessage("@团团 月亮湾集合怎么去", "甲", SenderType.OTHER, "测试群", sender_wxid="wx_a")
+        gen.record_group_reply_delivery("测试群", prior, "从北门进去呀", False, [prior])
+        continuation = ChatMessage("@团团 就是，刚才那个呢？", "甲", SenderType.OTHER, "测试群", sender_wxid="wx_a")
+        new_topic = ChatMessage("@团团 对了，月亮湾今天下雨吗？", "甲", SenderType.OTHER, "测试群", sender_wxid="wx_a")
+        quote = ChatMessage("@团团 就是，那条呢？", "甲", SenderType.OTHER, "测试群", sender_wxid="wx_a",
+                            quoted_text="团团：晚上九点开车")
+        unread = [continuation, new_topic, quote]
+
+        prompt = ET.fromstring(gen._build_user_prompt(unread, [prior, *unread], is_group=True))
+        items = prompt.findall("./unread/message")
+
+        assert [item.get("reply_route") for item in items] == ["at", "at", "at"]
+        assert [item.findtext("./followup_context/bot_reply") for item in items] == ["从北门进去呀", None, None]
 
     def test_same_display_name_with_different_wxids_hides_personal_memory(self, monkeypatch):
         monkeypatch.setattr("src.reply.generator.AT_KEEP_RATE", 0)

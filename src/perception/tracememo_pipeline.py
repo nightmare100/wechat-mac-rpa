@@ -167,6 +167,14 @@ class TraceMemoPipeline:
             raise TraceMemoError("群不在 TraceMemo 监听列表中")
         return self._read_group_messages(talker, name, start_time)
 
+    def recent_group_messages_by_name(self, chat_name: str, start_time: int) -> list[ChatMessage] | None:
+        """Read an observed group's recent messages without advancing the polling cursor."""
+        target = _normalize_chat_name(chat_name)
+        for talker, name in self._targets:
+            if _normalize_chat_name(name) == target:
+                return self._read_group_messages(talker, name, start_time)
+        return None
+
     def _message(self, row, talker, name):
         if row.get("sessionId") and row["sessionId"] != talker:
             raise ValueError("wrong conversation")

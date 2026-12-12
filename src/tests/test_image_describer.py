@@ -186,6 +186,7 @@ def test_new_image_requires_address_or_explicit_continuation(monkeypatch, tmp_pa
 
     # Bot 刚回复过 Alice，Alice 进入 followup 窗口后直接发图
     prev_alice = _txt_msg("@小糯米 我刚打完魔物", "Alice", is_at_me=True, create_time=995)
+    bot.generator.followup.now = lambda: 1000.0
     bot.generator.followup.record("弓箭2战神公会", [prev_alice], ["@Alice 打得不错呀"])
     self_msg = _txt_msg("@Alice 打得不错呀", "自己", sender_type=SenderType.SELF, create_time=1000)
     alice_img = _img_msg("Alice", media_url="/media/f1", server_id="f1", create_time=1010)

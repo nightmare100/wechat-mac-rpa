@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """L1 Domain Models - 基础数据类型"""
 
+from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, FrozenSet, List, Optional
+from typing import Dict, FrozenSet, Hashable, List, Optional
 
 # 媒体消息类型常量，供各模块统一引用
 MEDIA_MESSAGE_TYPES: FrozenSet[str] = frozenset({"image", "sticker", "mixed", "link_card", "video"})
@@ -78,6 +79,16 @@ class ChatMessage:
     media_url: str = ""               # TraceMemo 图片消息的 media.url，只在内存中使用
 
 
+@dataclass(frozen=True)
+class TextSendReceipt:
+    chat_name: str
+    text: str
+    since: int
+    before: Counter[Hashable]
+    attempted_at: float
+    sent_at: float
+
+
 @dataclass
 class ActionResult:
     success: bool
@@ -86,6 +97,8 @@ class ActionResult:
     # skipped=True 表示静默模式主动跳过发送（非真实失败）。
     # 调用方据此区分：静默跳过应 mark_replied 避免卡循环，真实失败不 mark_replied。
     skipped: bool = False
+    sent_at: Optional[float] = None  # 观察确认后保留实际发送时间，可能早于确认到达
+    text_receipt: Optional[TextSendReceipt] = None
 
 
 @dataclass

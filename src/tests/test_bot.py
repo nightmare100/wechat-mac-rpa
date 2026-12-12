@@ -4,6 +4,7 @@
 import json
 import os
 import time
+from collections import Counter
 from dataclasses import replace
 from unittest.mock import Mock
 from xml.etree import ElementTree
@@ -514,6 +515,178 @@ class TestWeChatBot:
         assert model.chat.call_count == 1
         assert msg.replied and msg.reply_text == "第一条 | 第二条"
         assert not bot._group_reply_retries
+
+    def test_followup_retry_keeps_both_sent_parts_and_spends_one_round(self, bot, monkeypatch):
+        monkeypatch.setenv("BOT_AT_KEYWORD", "囡囡")
+        group = "测试群"
+        seed = ChatMessage("@囡囡 集合怎么走？", "甲", SenderType.OTHER, group, sender_wxid="wx_a", create_time=90)
+        followup = replace(seed, text="就是，怎么走来着？", create_time=105)
+        batch = [followup]
+        model = Mock()
+        model.chat.return_value = '{"replies":["在青竹集合","从南门进"],"reply_to":[1,1]}'
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, batch)
+        clock = [100.0]
+        bot.generator.followup.now = lambda: clock[0]
+        bot.generator.followup.randint = lambda lo, hi: 2
+        bot.generator.record_group_reply_delivery(group, seed, "去青竹集合吧", False, [seed])
+        bot.sender.send.side_effect = [ActionResult(True), ActionResult(False), ActionResult(True)]
+
+        clock[0] = 106.0
+        bot.tick()
+        assert not followup.replied
+        assert bot.generator.followup.candidates(group) == [("甲", 1)]
+
+        between = replace(seed, text="确实，在哪碰头来着？", create_time=107)
+        batch.append(between)
+        state.messages.append(between)
+        clock[0] = 110.0
+        bot._chat_send_backoff_until[group] = 0
+        bot.tick()
+
+        assert [call.args[0] for call in bot.sender.send.call_args_list] == ["在青竹集合", "从南门进", "从南门进"]
+        assert model.chat.call_count == 1
+        assert bot.generator.followup.candidates(group) == [("甲", 1)]
+        assert followup.reply_text == "在青竹集合 | 从南门进"
+        after = replace(seed, text="就是，走哪边来着？", create_time=111)
+        prompt = ElementTree.fromstring(bot.generator._build_user_prompt(
+            [between, after], [*state.messages, after], is_group=True,
+        ))
+        assert [m.findtext("./followup_context/bot_reply") for m in prompt.findall("./unread/message")] == [
+            "在青竹集合", "在青竹集合\n从南门进",
+        ]
+
+    @pytest.mark.parametrize("live", [
+        False,
+        pytest.param(True, marks=pytest.mark.skipif(
+            os.environ.get("RUN_LIVE_REPLY_TEST") != "1", reason="requires explicit live model run",
+        )),
+    ], ids=["stub", "deepseek"])
+    def test_text_delivery_waits_for_outgoing_message(self, bot, monkeypatch, caplog, live):
+        from src.action.message_sender import WeChatMessageSender
+        from src.tests.test_live_reply_addressing import _check_model_response
+        from src.tests.test_message_sender import MockSystemAutomation
+
+        model = _configure_live_deepseek(monkeypatch) if live else Mock(last_thinking="")
+        if not live:
+            model.chat.return_value = '{"replies":["在呀"],"reply_to":[1]}'
+        group = "模拟群"
+        msg = ChatMessage("@团团 在吗？只要回一句", "甲", SenderType.OTHER, group, is_at_me=True)
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, [msg])
+        snapshot = Mock(return_value=Counter({("local", 1): 1}))
+        sender = WeChatMessageSender(automation=MockSystemAutomation(), outgoing_text_snapshot=snapshot)
+        pasted = []
+        monkeypatch.setattr(sender, "_pbcopy", lambda text: (pasted.append(text) or 0, ""))
+        monkeypatch.setattr(sender, "_verify", lambda: (pasted[-1], 0, 0))
+        press_return = Mock(return_value=(0, ""))
+        monkeypatch.setattr(sender, "_send_return", press_return)
+        bot.sender = sender
+
+        bot.tick()
+        if live:
+            _check_model_response(bot.generator, caplog, "微信确认前保持原请求未读")
+        press_return.assert_called_once()
+        assert not msg.replied and not state.pending_self_messages
+        assert not bot.generator.followup.candidates(group)
+        assert pasted and bot._group_reply_retries
+        snapshot.return_value = Counter({("local", 1): 1, ("local", 2): 1})
+        bot._chat_send_backoff_until[group] = 0
+
+        bot.tick()
+
+        press_return.assert_called_once()
+        assert msg.replied and msg.reply_text == pasted[0]
+        assert bot.generator.followup.candidates(group)
+        assert not bot._group_reply_retries
+
+    def test_cancelled_text_receipt_cannot_confirm_another_users_identical_reply(self, bot, monkeypatch):
+        from src.action.message_sender import WeChatMessageSender
+        from src.tests.test_message_sender import MockSystemAutomation
+
+        monkeypatch.setenv("BOT_NAME", "团团")
+        monkeypatch.setenv("BOT_AT_KEYWORD", "团团")
+        group = "模拟群"
+        first = ChatMessage("@团团 第一件事", "甲", SenderType.OTHER, group, sender_wxid="wx_a")
+        batch = [first]
+        model = Mock(last_thinking="")
+        model.chat.return_value = '{"replies":["收到"],"reply_to":[1]}'
+        state = _configure_group_reply_simulation(bot, monkeypatch, model, batch)
+        snapshot = Mock(return_value=Counter())
+        sender = WeChatMessageSender(automation=MockSystemAutomation(), outgoing_text_snapshot=snapshot)
+        monkeypatch.setattr(sender, "_verify", lambda: ("收到", 0, 0))
+        press_return = Mock(return_value=(0, ""))
+        monkeypatch.setattr(sender, "_send_return", press_return)
+        bot.sender = sender
+
+        bot.tick()
+        retry = bot._group_reply_retries[(group, None)]
+        assert retry.pending[0].receipt is not None and not first.replied
+        cancellation = replace(first, text="@团团 刚才那个问题不用回了")
+        batch.append(cancellation)
+        state.messages.append(cancellation)
+        bot.tick()
+        assert first.replied and not first.reply_text and not bot._group_reply_retries
+
+        # 甲的消息现在才出现在聊天记录里。乙的新发送应以它作为已存在的消息。
+        snapshot.return_value = Counter({("local", 1): 1})
+        second = replace(first, text="@团团 第二件事", sender="乙", sender_wxid="wx_b", replied=False)
+        batch.append(second)
+        state.messages.append(second)
+        bot.tick()
+
+        assert press_return.call_count == 2
+        assert not second.replied and not second.reply_text
+        retry = bot._group_reply_retries[(group, None)]
+        assert retry.pending[0].source is second
+        assert retry.pending[0].receipt.before == snapshot.return_value
+
+        snapshot.return_value = Counter({("local", 1): 1, ("local", 2): 1})
+        bot._chat_send_backoff_until[group] = 0
+        bot.tick()
+        assert press_return.call_count == 2
+        assert second.replied and second.reply_text == "收到"
+
+    @pytest.mark.parametrize("live", [
+        False,
+        pytest.param(True, marks=pytest.mark.skipif(
+            os.environ.get("RUN_LIVE_REPLY_TEST") != "1", reason="requires explicit live model run",
+        )),
+    ], ids=["stub", "deepseek"])
+    def test_generation_backoff_keeps_unread_until_model_recovers(self, bot, monkeypatch, caplog, live):
+        from src.tests.test_live_reply_addressing import _check_model_response
+
+        model = _configure_live_deepseek(monkeypatch) if live else Mock(last_thinking="")
+        recovered_chat = model.chat
+        if not live:
+            recovered_chat.return_value = '{"replies":["在呀"],"reply_to":[1]}'
+        retrying_chat = Mock(side_effect=RuntimeError("模拟模型端点不可用"))
+        monkeypatch.setattr(model, "chat", retrying_chat)
+        group = "模拟群"
+        msg = ChatMessage("@团团 在吗？只要回一句", "甲", SenderType.OTHER, group, is_at_me=True)
+        _configure_group_reply_simulation(bot, monkeypatch, model, [msg])
+        clock = [100.0]
+        monkeypatch.setattr("src.bot.wechat_bot.time.monotonic", lambda: clock[0])
+
+        bot.tick()
+        assert retrying_chat.call_count == 3
+        assert bot._generation_backoff[group] == (1, 115.0)
+        for _ in range(3):
+            bot.tick()
+        assert retrying_chat.call_count == 3 and not msg.replied
+        clock[0] = 115.0
+        bot.tick()
+        assert retrying_chat.call_count == 6
+        assert bot._generation_backoff[group] == (2, 145.0)
+        bot.sender.send.assert_not_called()
+
+        monkeypatch.setattr(model, "chat", recovered_chat)
+        clock[0] = 145.0
+        bot.tick()
+
+        if live:
+            _check_model_response(bot.generator, caplog, "模型退避后恢复")
+        assert msg.replied and msg.reply_text and msg.reply_text != "(未回复)"
+        assert group not in bot._generation_backoff
+        bot.sender.send.assert_called()
 
     def test_sender_can_cancel_a_pending_part_during_send_backoff(self, bot, monkeypatch):
         monkeypatch.setenv("BOT_NAME", "团团")

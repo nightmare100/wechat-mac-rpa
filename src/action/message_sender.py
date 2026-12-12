@@ -11,11 +11,16 @@ import threading
 import time
 import unicodedata
 from abc import ABC, abstractmethod
+from collections import Counter
+from dataclasses import replace
+from typing import Callable, ContextManager, Hashable
 
 from src.action.system_automation import MacOSSystemAutomation, SystemAutomation
-from src.models.base import ActionResult
+from src.models.base import ActionResult, TextSendReceipt
 
 _logger = logging.getLogger("src.message_sender")
+_TEXT_CONFIRM_DELAYS = (0.0, 0.5, 1.0, 1.5)
+_TEXT_RETRY_WAIT_SECONDS = 15.0
 
 
 class MessageSender(ABC):
@@ -58,6 +63,9 @@ class WeChatMessageSender(MessageSender):
         self,
         silent_mode: bool = False,
         automation: SystemAutomation | None = None,
+        *,
+        outgoing_text_snapshot: Callable[[str, str, int], Counter[Hashable]] | None = None,
+        window_lock: ContextManager | None = None,
     ):
         self.silent_mode = silent_mode
         self.automation = automation or MacOSSystemAutomation()
@@ -66,7 +74,8 @@ class WeChatMessageSender(MessageSender):
         self._silent_whitelist = {n.strip() for n in raw.split(",") if n.strip()}
         # 发送锁：确保整个 save_clipboard → send → restore_clipboard 流程串行，
         # 防止并发 send 导致剪贴板内容互相覆盖/丢失
-        self._send_lock = threading.Lock()
+        self._send_lock = window_lock if window_lock is not None else threading.RLock()
+        self._outgoing_text_snapshot = outgoing_text_snapshot
 
     def _in_silent_whitelist(self, chat_name: str) -> bool:
         """判断 chat_name 是否在静默白名单内。
@@ -233,21 +242,66 @@ class WeChatMessageSender(MessageSender):
         _logger.info(f"[Sender] return 发送 returncode: {rc}")
         return rc, stderr[:200]
 
+    def _read_text_snapshot(self, chat_name: str, text: str, since: int) -> Counter[Hashable] | None:
+        if self._outgoing_text_snapshot is None:
+            return None
+        try:
+            return self._outgoing_text_snapshot(chat_name, text, since)
+        except Exception as exc:
+            _logger.warning("[Sender] 读取发送确认失败 (%s)", type(exc).__name__)
+            return None
+
+    def _submit_text(self, chat_name: str, text: str, previous: TextSendReceipt | None) -> ActionResult:
+        since = previous.since if previous else max(0, int(time.time()) - 2)
+        before = self._read_text_snapshot(chat_name, text, since)
+        if before is None:
+            return ActionResult(False, error="无法读取发送前的聊天记录", text_receipt=previous)
+        if previous and before - previous.before:
+            try:
+                self._clear_input()
+            except Exception as exc:
+                _logger.warning("[Sender] 已确认上次发送，清理本次草稿失败 (%s)", type(exc).__name__)
+            return ActionResult(True, sent_text=text, sent_at=previous.sent_at)
+
+        started_at = time.time()
+        pending = TextSendReceipt(chat_name, text, int(started_at), before, time.monotonic(), started_at)
+        try:
+            rc, err = self._send_return()
+        except Exception as exc:
+            rc, err = 1, type(exc).__name__
+        finally:
+            pending = replace(pending, sent_at=time.time())
+        for delay in _TEXT_CONFIRM_DELAYS:
+            if delay:
+                time.sleep(delay)
+            observed = self._read_text_snapshot(chat_name, text, pending.since)
+            if observed is None:
+                break
+            if observed - before:
+                _logger.info("[Sender] 已在目标聊天确认新发出的文本")
+                return ActionResult(True, sent_text=text, sent_at=pending.sent_at)
+
+        error = "微信聊天记录尚未确认发出此消息"
+        if rc != 0:
+            error = f"{error}（回车脚本返回失败：{err}）"
+        return ActionResult(False, error=error, text_receipt=pending)
+
     # ------------------------------------------------------------------
     # 主发送方法
     # ------------------------------------------------------------------
 
-    def send(self, text: str, chat_name: str = "") -> ActionResult:
+    def send(self, text: str, chat_name: str = "", *, receipt: TextSendReceipt | None = None) -> ActionResult:
         """发送文本消息到当前微信聊天。
 
-        静默模式下不实际发送，只记录日志并返回模拟成功。
+        静默模式下跳过发送。
         白名单内的聊天在静默模式下仍然实际发送。
         整个流程加锁，防止并发 send 导致剪贴板内容互相覆盖。
+        仅在重试同一次发送时传入该次返回的回执。
         """
         with self._send_lock:
-            return self._send_impl(text, chat_name)
+            return self._send_impl(text, chat_name, receipt)
 
-    def _send_impl(self, text: str, chat_name: str = "") -> ActionResult:
+    def _send_impl(self, text: str, chat_name: str, previous: TextSendReceipt | None) -> ActionResult:
         """send 的实际实现，由 send() 持锁后调用。"""
         if self.silent_mode:
             if self._in_silent_whitelist(chat_name):
@@ -258,20 +312,24 @@ class WeChatMessageSender(MessageSender):
                 # 避免误标已回复导致对方消息被永久跳过（sent_text 仍记录意图文本供诊断）
                 return ActionResult(success=False, sent_text=text, error="静默模式跳过发送", skipped=True)
 
-        t_send_start = time.time()
-        perf = {}
+        if previous is not None:
+            if (previous.chat_name, previous.text) != (chat_name, text):
+                return ActionResult(False, error="回执与当前发送不匹配")
+            observed = self._read_text_snapshot(chat_name, text, previous.since)
+            if observed is not None and observed - previous.before:
+                _logger.info("[Sender] 已确认上一次发送的文本，跳过重复提交")
+                return ActionResult(True, sent_text=text, sent_at=previous.sent_at)
+            if observed is None or time.monotonic() - previous.attempted_at < _TEXT_RETRY_WAIT_SECONDS:
+                return ActionResult(False, error="等待上一次发送确认", text_receipt=previous)
 
         # 保存用户原始剪贴板内容（尽力恢复文本内容）
         original_clipboard = ""
-        t0 = time.time()
         try:
             ok, cb_text = self.automation.get_clipboard_text()
             if ok:
                 original_clipboard = cb_text
-            perf["read_clipboard"] = (time.time() - t0) * 1000
         except Exception as e:
             _logger.warning(f"[Sender] 读取原始剪贴板异常: {e}")
-            perf["read_clipboard"] = 0
 
         _logger.info(
             f"[Sender] 开始发送, 文本长度: {len(text)} 字符, "
@@ -340,23 +398,7 @@ class WeChatMessageSender(MessageSender):
                 is_match, pasted_text, err = _try_once(delay, label)
 
                 if is_match:
-                    rc, err = self._send_return()
-                    if rc == 0:
-                        t_total_ms = (time.time() - t_send_start) * 1000
-                        _logger.info(
-                            f"[Perf][Sender] total={t_total_ms:.0f}ms "
-                            f"read_clipboard={perf.get('read_clipboard', 0):.0f}ms "
-                            f"attempt={attempt}"
-                        )
-                        _logger.info(
-                            f"[Sender] 发送成功, 文本长度: {len(text)}, "
-                            f"重试次数: {attempt}"
-                        )
-                        return ActionResult(success=True, sent_text=text)
-                    else:
-                        return ActionResult(
-                            success=False, error=f"回车发送失败: {err}"
-                        )
+                    return self._submit_text(chat_name, text, previous)
 
                 # 不是最后一次：如果流程正常走到了 verify（err 为空），先清空输入框
                 if attempt < 2 and err == "":
@@ -372,10 +414,7 @@ class WeChatMessageSender(MessageSender):
             )
             is_match, pasted_text, err = _try_once(1.0, "fallback paste")
             if is_match:
-                rc, err = self._send_return()
-                if rc == 0:
-                    _logger.info("[Sender] fallback paste 发送成功")
-                    return ActionResult(success=True, sent_text=text)
+                return self._submit_text(chat_name, text, previous)
 
             # fallback 2: pbcopy + Command+V 粘贴（比 keystroke 更可靠，支持中文）
             _logger.warning(
@@ -401,14 +440,12 @@ class WeChatMessageSender(MessageSender):
                             f"raw_repr={repr(pasted_text[:120])}"
                         )
                         if is_match:
-                            rc2, err2 = self._send_return()
-                            if rc2 == 0:
-                                _logger.info("[Sender] fallback paste 发送成功")
-                                return ActionResult(success=True, sent_text=text)
+                            return self._submit_text(chat_name, text, previous)
 
             # 全部失败
             return ActionResult(
                 success=False,
+                text_receipt=previous,
                 error=(
                     f"发送失败，3 次重试+fallback 后仍不匹配。"
                     f"最后信息: {err or repr(pasted_text[:200])}"
@@ -417,7 +454,7 @@ class WeChatMessageSender(MessageSender):
 
         except Exception as e:
             _logger.error(f"[Sender] 发送异常: {e}")
-            return ActionResult(success=False, error=str(e))
+            return ActionResult(success=False, error=str(e), text_receipt=previous)
         finally:
             # 恢复用户原始剪贴板内容
             try:

@@ -6,9 +6,11 @@ import os
 import random
 import re
 import time
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from threading import RLock
 from typing import Callable, Optional
 
 from src.action.chat_list_clicker import ChatListClicker
@@ -21,7 +23,7 @@ from src.utils.time_window import in_sleep_window, parse_sleep_hours
 from src.capture.window_capture import WeChatNotReadyError
 from src.logging.bot_logger import BotLogger, get_logger
 from src.memory import MemoryEngine
-from src.models.base import ActionResult, ChatMessage, PerceptionResult, SenderType
+from src.models.base import ActionResult, ChatMessage, PerceptionResult, SenderType, TextSendReceipt
 from src.perception.vision_pipeline import VisionPipeline
 from src.perception.tracememo_pipeline import TraceMemoError
 from src.reply.generator import ReplyGenerator, _UNKNOWN_SENDERS, _get_judge_worker, _sender_key
@@ -38,6 +40,7 @@ WAKE_BACKLOG_SECONDS = 1800  # 醒来后多长时间内，聊天第一次看到�
 ONLINE_SILENCE_MINUTES = (20, 30)  # 答应朧月上线后静默多少分钟（随机）
 BURST_QUIET_SECONDS = 10  # 群里没 @ 我的消息：最新一条出现后这么久没新消息再回，把连发的几条合并成一次回复
 BURST_MAX_WAIT_SECONDS = 90  # 最早一条出现后最多等这么久，一直有人说话也照回
+GENERATION_BACKOFF_SECONDS = (15.0, 30.0, 60.0, 120.0)
 
 
 _REPLY_CANCELLATION_RE = re.compile(
@@ -56,6 +59,7 @@ class _PendingReplyText:
     text: str
     source: ChatMessage
     chime_in: bool
+    receipt: TextSendReceipt | None = None
 
 
 @dataclass
@@ -131,6 +135,11 @@ class WeChatBot:
             msg, addressed=self._fixed_flow_addressed(chat_name, msg, history),
         )) for msg in messages]
         matched = [(msg, keyword) for msg, keyword in matched if keyword is not None]
+        receipts = self._fixed_flow_receipts
+        previous = receipts.get(chat_name)
+        if previous is not None and not any(msg is previous[0] for msg, _ in matched):
+            receipts.pop(chat_name, None)
+            previous = None
         if not matched:
             return False
         for msg, keyword in matched:
@@ -144,17 +153,24 @@ class WeChatBot:
             reply = ("回复过啦，请看上面的消息" if is_repeat
                      else self.fixed_flow.reply(msg, keyword))
             self.logger.info("[FixedFlow] chat=%s keyword=%s", chat_name, keyword)
-            result = self._send_text(chat_name, reply)
+            receipt = None
+            if previous is not None and msg is previous[0]:
+                receipts.pop(chat_name, None)
+                if previous[1].text == reply:
+                    receipt = previous[1]
+            result = self._send_text(chat_name, reply, receipt=receipt) if receipt else self._send_text(chat_name, reply)
             self.logger.log_send(tick_id, success=result.success, text=reply, error=result.error)
             self.debug_logger.log_action("fixed_flow", action_input=keyword,
                                          success=result.success, error=result.error or "")
             if not result.success and not result.skipped:
+                if result.text_receipt is not None:
+                    receipts[chat_name] = (msg, result.text_receipt)
                 break  # 发送失败不标记，不回落模型，下一轮重试。
             self.global_store.mark_replied(chat_name, msg, reply if result.success else "")
             if result.success:
                 followup = getattr(self.generator, "followup", None)
                 if followup is not None:
-                    followup.record(chat_name, [msg], [reply], history=history)
+                    followup.record(chat_name, [msg], [reply], history=history, sent_at=getattr(result, "sent_at", None))
                 # 空结果或失败提示不算发过攻略；提醒本身也不延长窗口。
                 if not is_repeat and any(url in reply for url in (
                     "https://archero2hub.com/", "https://archero.wiki/",
@@ -228,9 +244,10 @@ class WeChatBot:
         return self._send_file_to_chat(chat_name, image_path)
 
     def _send_file_to_chat(self, chat_name: str, file_path) -> ActionResult:
-        if not self._prepare_send_target(chat_name):
-            return ActionResult(success=False, error="无法打开或校验目标聊天")
-        return self.sender.send_file(str(file_path), chat_name=chat_name)
+        with self._window_lock:
+            if not self._prepare_send_target(chat_name):
+                return ActionResult(success=False, error="无法打开或校验目标聊天")
+            return self.sender.send_file(str(file_path), chat_name=chat_name)
 
     def _handle_treasure_flow(self, chat_name, messages, tick_id):
         flow = getattr(self, "treasure_flow", None)
@@ -425,8 +442,10 @@ class WeChatBot:
         else:
             self.perception = VisionPipeline(profile)
         self.global_store = GlobalStore()
+        self._window_lock = RLock()
         self.policy = ReplyPolicy(require_at_in_group=False)
         self.fixed_flow = FixedFlow.from_env()
+        self._fixed_flow_receipts: dict[str, tuple[ChatMessage, TextSendReceipt]] = {}
 
         if llm_client is not None:
             actual_llm = llm_client
@@ -524,7 +543,11 @@ class WeChatBot:
             mood_engine=self.mood_engine,
         )
         self.generator._system_prompt()  # persona 占位符（BOT_NAME 等）未配置时启动即报错
-        self.sender = WeChatMessageSender(silent_mode=os.environ.get("WECHAT_SILENT_MODE") == "1")
+        self.sender = WeChatMessageSender(
+            silent_mode=os.environ.get("WECHAT_SILENT_MODE") == "1",
+            outgoing_text_snapshot=self._outgoing_text_snapshot,
+            window_lock=self._window_lock,
+        )
         self.treasure_flow = self._build_treasure_flow()
         self.menu_flow = self._build_menu_flow()
         self.study_quiz_flow = None
@@ -557,6 +580,7 @@ class WeChatBot:
             send=self.send_to_chat,
             send_voice=self._send_voice_line,
             last_activity=self.global_store.last_message_time,
+            window_lock=self._window_lock,
         )
         # 休眠时段（.env 的 SLEEP_HOURS），见 src/utils/time_window.py
         self.ignore_sleep_hours = os.environ.get("IGNORE_SLEEP_HOURS", "0").strip() == "1"
@@ -603,9 +627,7 @@ class WeChatBot:
             abs_path = os.path.abspath(file_path)
             if not os.path.exists(abs_path):
                 return f"文件不存在: {file_path}"
-            if not self._prepare_send_target(chat_name):
-                return "发送失败: 无法校验目标聊天"
-            result = self.sender.send_file(abs_path, chat_name=chat_name)
+            result = self._send_file_to_chat(chat_name, abs_path)
             if result.success:
                 return f"已发送文件: {file_name}"
             return f"发送失败: {result.error}"
@@ -664,6 +686,7 @@ class WeChatBot:
         self._consecutive_send_failures: int = 0
         self._chat_send_failures: dict[str, int] = {}
         self._chat_send_backoff_until: dict[str, float] = {}
+        self._generation_backoff: dict[str, tuple[int, float]] = {}
         self._group_reply_retries: dict[tuple[str, Optional[str]], _GroupReplyRetry] = {}
         self._send_retry_limit: int = self._parse_non_negative_int_env("BOT_SEND_RETRY_LIMIT", 3)
         self._max_consecutive_send_failures: int = self._parse_non_negative_int_env(
@@ -746,7 +769,8 @@ class WeChatBot:
                 self.debug_logger.log_action("none", action_input="", success=False, error=str(exc))
                 return
             except WeChatNotReadyError:
-                recovery = self._login_handler.handle()
+                with self._window_lock:
+                    recovery = self._login_handler.handle()
                 if recovery.status == LoginRecoveryStatus.SUCCESS:
                     result = self.perception.perceive()
                 else:
@@ -930,6 +954,8 @@ class WeChatBot:
             group_retries = getattr(self, "_group_reply_retries", {})
             if not unreplied:
                 group_retries.pop(retry_key, None)
+                self._fixed_flow_receipts.pop(chat_name, None)
+                self._generation_backoff.pop(chat_name, None)
                 self.logger.log_decision(tick_id, should_reply=False, reason="无未回复消息", latest_text="")
                 self.debug_logger.log_action("none", action_input="", success=False, error="无未回复消息")
                 # 当前聊天无未回复消息，尝试切换到其他未读聊天
@@ -1095,6 +1121,13 @@ class WeChatBot:
                     latest_text=unreplied[-1].text if unreplied else "",
                 )
                 return
+            generation_failures, retry_at = self._generation_backoff.get(chat_name, (0, 0.0))
+            if time.monotonic() < retry_at:
+                self.logger.log_decision(
+                    tick_id, should_reply=False, reason="模型生成失败退避中",
+                    latest_text=unreplied[-1].text if unreplied else "",
+                )
+                return
 
             # 仅在有明确 target（非主动插话）且 target 发了图片时，按需补全图片视觉描述
             self._enrich_target_images(chat_name, to_reply, all_messages, is_group)
@@ -1236,12 +1269,17 @@ class WeChatBot:
                 reply_text=reply_text,
             )
 
+            generation_failed = not replies and getattr(self.generator, "last_generation_failed", False) is True
+            if not generation_failed:
+                self._generation_backoff.pop(chat_name, None)
             if not replies:
-                if getattr(self.generator, "last_generation_failed", False) is True:
+                if generation_failed:
+                    delay = GENERATION_BACKOFF_SECONDS[min(generation_failures, len(GENERATION_BACKOFF_SECONDS) - 1)]
+                    self._generation_backoff[chat_name] = (generation_failures + 1, time.monotonic() + delay)
                     self.logger.log_decision(
                         tick_id,
                         should_reply=False,
-                        reason=f"LLM 生成失败，保留未读等待重试 ({len(unreplied)} 条)",
+                        reason=f"LLM 生成失败，{delay:g} 秒后重试，保留 {len(unreplied)} 条未读",
                         latest_text=unreplied[-1].text if unreplied else "",
                     )
                     self.debug_logger.log_action(
@@ -1274,6 +1312,7 @@ class WeChatBot:
             # 回复语音：命中时语音替代整批文字；dry_run 只记日志；失败改发同样的文字
             send_failed = False
             failed_reply_index = None
+            failed_receipt = None
             send_skipped = False  # 静默模式跳过（非真实失败），应视为已处理避免卡循环
             sent_replies = []
             confirmed_replies: dict[int, str] = {}
@@ -1419,7 +1458,7 @@ class WeChatBot:
                     if not action_result.skipped:
                         confirmed_replies[i] = reply
                         if callable(record_reply_sent):
-                            record_reply_sent(i, reply)
+                            record_reply_sent(i, reply, sent_at=getattr(action_result, "sent_at", None))
                 elif action_result.skipped:
                     # 静默模式主动跳过（非白名单聊天）：不真实发送，但视为已处理，
                     # mark_replied 避免该聊天因"未回复"反复重试占满轮询、挡住白名单群。
@@ -1428,6 +1467,7 @@ class WeChatBot:
                 else:
                     send_failed = True
                     failed_reply_index = i
+                    failed_receipt = getattr(action_result, "text_receipt", None)
                     break
                 if i < len(replies) - 1:
                     time.sleep(1.5)
@@ -1502,7 +1542,10 @@ class WeChatBot:
                 pending = []
                 if failed_reply_index is not None:
                     pending = [
-                        _PendingReplyText(replies[i], resolved_sources[i], self.generator.pending_reply_is_chime_in(i))
+                        _PendingReplyText(
+                            replies[i], resolved_sources[i], self.generator.pending_reply_is_chime_in(i),
+                            failed_receipt if i == failed_reply_index else None,
+                        )
                         for i in range(failed_reply_index, len(replies))
                     ]
                     self._group_reply_retries[retry_key] = _GroupReplyRetry(pending, delivered_by_message)
@@ -1593,8 +1636,10 @@ class WeChatBot:
         except Exception as e:
             self.logger.warning(f"保存全局状态失败: {e}")
 
-    def _send_reply_text(self, chat_name: str, text: str, tick_id: int) -> ActionResult:
-        result = self._send_text(chat_name, text)
+    def _send_reply_text(
+        self, chat_name: str, text: str, tick_id: int, *, receipt: TextSendReceipt | None = None,
+    ) -> ActionResult:
+        result = self._send_text(chat_name, text, receipt=receipt) if receipt else self._send_text(chat_name, text)
         self.logger.log_send(tick_id, success=result.success, text=text, error=result.error)
         self.debug_logger.log_action("send", action_input=text, success=result.success, error=result.error or "")
         if result.success and not result.skipped:
@@ -1681,11 +1726,14 @@ class WeChatBot:
             else:
                 allowed = self.generator.is_direct_group_reply_enabled(chat_name)
             if allowed:
-                result = self._send_reply_text(chat_name, item.text, tick_id)
+                result = self._send_reply_text(chat_name, item.text, tick_id, receipt=item.receipt)
                 if not result.success or result.skipped:
+                    retry.pending[0] = replace(item, receipt=getattr(result, "text_receipt", None))
                     break
                 sent.append(item)
-                self.generator.record_group_reply_delivery(chat_name, item.source, item.text, item.chime_in, history)
+                self.generator.record_group_reply_delivery(
+                    chat_name, item.source, item.text, item.chime_in, history, sent_at=getattr(result, "sent_at", None),
+                )
                 retry.delivered.setdefault(id(item.source), []).append(item.text)
             else:
                 self.logger.info("[ReplyRetry] '%s' 对应回复入口已关闭，取消待补发回复", chat_name)
@@ -1882,7 +1930,9 @@ class WeChatBot:
         self.logger.warning("[Recovery] 检测到服务号/公众号列表，点击左上角返回按钮")
         try:
             clicker = ChatListClicker(window_rect, scale_factor)
-            if clicker.click_back_button():
+            with self._window_lock:
+                clicked = clicker.click_back_button()
+            if clicked:
                 self._last_recovery_time = time.time()
                 self.logger.info("[Recovery] 返回按钮已点击，等待下一轮重新感知")
                 return True
@@ -2073,7 +2123,8 @@ class WeChatBot:
             return ""
 
         self.logger.info(f"[WeFlow] 准备点击 '{target_item.nickname}' at ({target_item.rect.x},{target_item.rect.y})")
-        clicked = clicker.click_item(target_item)
+        with self._window_lock:
+            clicked = clicker.click_item(target_item)
         if not clicked:
             self.logger.info(f"[WeFlow] 点击失败: '{target_item.nickname}'")
             return ""
@@ -2093,15 +2144,16 @@ class WeChatBot:
         if self.sender.silent_mode and not self.sender.in_silent_whitelist(chat_name):
             return ActionResult(success=False, error="静默模式非白名单，不发语音")
         try:
-            if not self._prepare_send_target(chat_name):
-                return ActionResult(success=False, error="无法校验目标聊天")
-            if not ChatOpener(self.perception).is_current(chat_name):  # 只读校验，不切换会话
-                return ActionResult(success=False, error="当前窗口校验失败")
-            if getattr(self, "_voice_sender", None) is None:
-                from src.action.voice_sender import VoiceSender
-                self._voice_sender = VoiceSender()
-            tune = {"rate": decision.rate, "style": decision.style}
-            return self._voice_sender.send(decision.text, decision.mood, **{k: v for k, v in tune.items() if v is not None})
+            with self._window_lock:
+                if not self._prepare_send_target(chat_name):
+                    return ActionResult(success=False, error="无法校验目标聊天")
+                if not ChatOpener(self.perception).is_current(chat_name):  # 只读校验，不切换会话
+                    return ActionResult(success=False, error="当前窗口校验失败")
+                if getattr(self, "_voice_sender", None) is None:
+                    from src.action.voice_sender import VoiceSender
+                    self._voice_sender = VoiceSender()
+                tune = {"rate": decision.rate, "style": decision.style}
+                return self._voice_sender.send(decision.text, decision.mood, **{k: v for k, v in tune.items() if v is not None})
         except Exception as e:  # 语音是附加能力，任何异常都改发文字
             return ActionResult(success=False, error=str(e))
 
@@ -2138,14 +2190,44 @@ class WeChatBot:
             self.logger.warning("无法打开或校验目标聊天，取消发送")
             return False
 
-    def _send_text(self, chat_name: str, text: str) -> ActionResult:
-        if not self._prepare_send_target(chat_name):
-            return ActionResult(success=False, error="无法打开或校验目标聊天")
-        return self.sender.send(text, chat_name=chat_name)
+    def _send_text(self, chat_name: str, text: str, *, receipt: TextSendReceipt | None = None) -> ActionResult:
+        with self._window_lock:
+            if not self._prepare_send_target(chat_name):
+                return ActionResult(False, error="无法打开或校验目标聊天", text_receipt=receipt)
+            if receipt is not None:
+                return self.sender.send(text, chat_name=chat_name, receipt=receipt)
+            return self.sender.send(text, chat_name=chat_name)
 
-    def send_to_chat(self, chat_name: str, text: str) -> ActionResult:
+    def _outgoing_text_snapshot(self, chat_name: str, text: str, since: int) -> Counter:
+        """Count matching outgoing messages without consuming new incoming messages."""
+        if getattr(self.perception, "source_name", None) == "tracememo":
+            messages = self.perception.recent_group_messages_by_name(chat_name, since)
+            if messages is not None:
+                identities = {
+                    ("local", msg.local_id) if msg.local_id is not None else ("server", msg.server_id)
+                    for msg in messages if msg.sender_type == SenderType.SELF and msg.message_type == "text"
+                    and msg.create_time is not None and msg.create_time >= since
+                    and WeChatMessageSender._clipboard_text_matches(text, msg.text)
+                }
+                return Counter(identities)
+
+        from src.message.extractor import MessageExtractor
+
+        capture = self.perception.capture.capture()
+        layout_parser = self.perception.layout
+        layout = layout_parser.parse(self.perception.ocr.recognize(capture.image_path), capture.image_path)
+        if not chat_name or _normalize_chat_name(layout.chat_name) != _normalize_chat_name(chat_name):
+            raise RuntimeError("无法确认当前微信聊天")
+        messages = MessageExtractor(layout_parser.profile).extract(layout)
+        expected = "".join(text.split())
+        return Counter(
+            "visible" for msg in messages if msg.sender_type == SenderType.SELF and msg.message_type == "text"
+            and "".join(msg.text.split()) == expected
+        )
+
+    def send_to_chat(self, chat_name: str, text: str, *, receipt: TextSendReceipt | None = None) -> ActionResult:
         """外部系统调用此接口主动发消息到指定聊天。"""
-        result = self._send_text(chat_name, text)
+        result = self._send_text(chat_name, text, receipt=receipt) if receipt else self._send_text(chat_name, text)
         if result.success:
             norm = _normalize_chat_name(chat_name)
             # 创建一条虚拟的已回复消息记录，放入 pending 等感知层确认

@@ -2,7 +2,8 @@
 """L4 Action Layer 单元测试"""
 
 
-from unittest.mock import patch
+from collections import Counter
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -20,7 +21,8 @@ class TestMessageSenderInterface:
 class TestWeChatMessageSender:
     def test_send_invokes_pbcopy_and_subprocess(self):
         """发送成功时会调用 pbcopy 与发送子流程"""
-        sender = WeChatMessageSender()
+        snapshot = Mock(side_effect=[Counter(), Counter({1: 1})])
+        sender = WeChatMessageSender(outgoing_text_snapshot=snapshot)
         text = "你好，世界"
 
         with patch.object(sender, "_ensure_wechat_frontmost", return_value=(True, "")), \
@@ -49,7 +51,8 @@ class TestWeChatMessageSender:
         mock_frontmost.assert_called()
 
     def test_send_returns_success_action_result(self):
-        sender = WeChatMessageSender()
+        snapshot = Mock(side_effect=[Counter(), Counter({1: 1})])
+        sender = WeChatMessageSender(outgoing_text_snapshot=snapshot)
         text = "hello"
 
         with patch.object(sender, "_ensure_wechat_frontmost", return_value=(True, "")), \

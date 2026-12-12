@@ -149,3 +149,47 @@ def test_other_messages_over_limit_invalidates_followup_candidate():
     assert t.candidates("g", history=at_limit) == [("得闲射击", 1)]
     over_limit = [self_msg] + [_m(f"路人{i}", str(i)) for i in range(FOLLOWUP_MAX_OTHER_MESSAGES + 1)] + [_m("得闲射击", "哈哈")]
     assert t.candidates("g", history=over_limit) == []
+
+
+def test_followup_needs_a_reply_visible_at_message_time():
+    tracker, _ = _tracker(clock=[1000.5])
+    seed = _m("相缺", "@囡囡 集合点在哪？")
+    seen_before_send = _m("相缺", "就是，符文呢？")
+    tracker.record_delivered("g", [seed], "青竹集合", False, [seed, seen_before_send])
+    early = _m("相缺", "确实，符文呢？")
+    early.create_time = 999
+    same_second = _m("相缺", "就是，集合点在哪里？")
+    same_second.create_time = 1000
+    self_reply = ChatMessage("青竹集合", "自己", SenderType.SELF, "g", create_time=1000)
+    after = _m("相缺", "就是，集合点在哪里？")
+    after.create_time = 1001
+
+    for message in (seen_before_send, early, same_second):
+        history = [seed, seen_before_send] if message is seen_before_send else [seed, seen_before_send, message]
+        assert not tracker.message_candidates("g", [message], history)
+        assert not tracker.allows_keyword("g", message, history)
+
+    history = [seed, seen_before_send, self_reply, same_second, after]
+    assert tracker.message_candidates("g", [same_second, after], history).keys() == {id(same_second), id(after)}
+
+
+def test_interleaved_reply_parts_join_their_own_source():
+    tracker, clock = _tracker(rounds=2)
+    first = _m("相缺", "@囡囡 集合几点？")
+    second = _m("相缺", "@囡囡 口令呢？")
+    tracker.record_delivered("g", [first], "九点集合", False, [first, second])
+    clock[0] = 1003
+    tracker.record_delivered("g", [second], "口令是白露", False, [first, second])
+    clock[0] = 1006
+    tracker.record_delivered("g", [first], "在青竹碰头", False, [first, second])
+    between = _m("相缺", "就是，口令是哪个？")
+    between.create_time = 1004
+    followup = _m("相缺", "就是，集合在哪儿？")
+    followup.create_time = 1007
+    candidates = tracker.message_candidates("g", [between, followup], [first, second, between, followup])
+    assert [part.text for part in candidates[id(between)].replies] == ["口令是白露"]
+    anchor = candidates[id(followup)]
+
+    assert [part.text for part in anchor.replies] == ["九点集合", "在青竹碰头"]
+    assert anchor.source is first
+    assert tracker.candidates("g") == [("相缺", 2)]

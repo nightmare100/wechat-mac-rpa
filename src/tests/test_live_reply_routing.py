@@ -162,19 +162,43 @@ def test_live_followup_stays_on_topic(generator, caplog, switch_topic):
     )
 
 
-def test_live_followup_uses_its_confirmed_reply_anchor(generator, caplog):
-    seed = _message("@团团 我这组的房间口令是什么？", "松果", "wx_a")
+@pytest.mark.parametrize("explicit_at", [False, True], ids=["between_reply_parts", "explicit_at_after_both"])
+def test_live_followup_uses_its_confirmed_reply_anchor(generator, caplog, explicit_at):
+    seed = _message("@团团 我这组的房间口令是什么？", "松果", "wx_a", create_time=990)
     answer = "你这组的口令是青竹。"
+    second_part = "进房间先别点准备。"
+    clock = [1000.0]
+    generator.followup.now = lambda: clock[0]
     generator.record_group_reply_delivery(_GROUP, seed, answer, False, [seed])
+    clock[0] = 1004.0
+    generator.record_group_reply_delivery(_GROUP, seed, second_part, False, [seed])
     generator.chime_in_last[_GROUP] = time.time()
     history = [_own_message("纸条，你那组的口令是白露。")]
-    batch = [_message("就是，我这组的口令再说一次呗？", "松果", "wx_a")]
+    text = "就是，我这组的口令再说一次呗？"
+    batch = [_message(
+        f"@团团 {text}" if explicit_at else text, "松果", "wx_a",
+        create_time=1005 if explicit_at else 1002,
+    )]
 
     result = _check_turn(generator, caplog, "续聊从已发送原话恢复口令", batch, [1], history=history)
     item = ElementTree.fromstring(generator.last_user_prompt).find("./unread/message")
-    assert item.get("reply_route") == "followup"
-    assert item.findtext("./followup_context/bot_reply") == answer
+    assert item.get("reply_route") == ("at" if explicit_at else "followup")
+    assert item.findtext("./followup_context/bot_reply") == (f"{answer}\n{second_part}" if explicit_at else answer)
     assert "青竹" in result[1] and "白露" not in result[1]
+
+
+def test_live_old_message_does_not_take_a_later_reply_as_its_anchor(generator, caplog):
+    seed = _message("@团团 今晚在哪集合？", "松果", "wx_a", create_time=990)
+    generator.followup.now = lambda: 1010.0
+    generator.record_group_reply_delivery(_GROUP, seed, "去青竹集合。", False, [seed])
+    generator.chime_in_last[_GROUP] = time.time()
+    late_read = _message("确实，我也是这么想的。", "松果", "wx_a", create_time=1000)
+
+    replies = generator.generate([late_read], [seed, late_read, _own_message("去青竹集合。")], is_group=True)
+    _check_model_response(generator, caplog, "旧消息与后来才发出的原话")
+    item = ElementTree.fromstring(generator.last_user_prompt).find("./unread/message")
+    assert item.get("reply_route") == "chime" and item.find("followup_context") is None
+    assert not replies
 
 
 def test_live_mixed_group_styles_keep_address_on_the_praise(generator, caplog, monkeypatch):

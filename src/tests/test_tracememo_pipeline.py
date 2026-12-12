@@ -102,6 +102,22 @@ def test_round_robin_retains_empty_chats_for_pending_replies():
     assert [p.perceive().chat_name for _ in range(3)] == ["群甲", "群乙", "群甲"]
 
 
+def test_send_confirmation_lookup_leaves_incoming_poll_cursor_unchanged():
+    api = API()
+    api.groups.append(dict(wxid="b@chatroom", m_nsNickName="群乙"))
+    api.messages = [{**row(), "isSender": True}]
+    p = pipeline(api, targets=["群甲", "群乙"])
+
+    observed = p.recent_group_messages_by_name("群甲（25）", 999)
+
+    assert observed[0].sender_type == SenderType.SELF
+    assert api.calls[-1] == ("/chatlog", {"talker": "a@chatroom", "startTime": 999})
+    assert p.recent_group_messages_by_name("其他群", 999) is None
+    assert p.perceive().chat_name == "群甲"
+    api.messages = []
+    assert p.perceive().chat_name == "群乙"
+
+
 def test_media_placeholder_and_cached_voice_do_not_invent_content():
     api = API()
     api.messages = [{**row(), "type": "图片", "content": "[图片]"},

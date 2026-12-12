@@ -1,8 +1,9 @@
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 import pytest
 from src.bot.wechat_bot import WeChatBot
-from src.models.base import ActionResult, ChatMessage, SenderType
+from src.models.base import ActionResult, ChatMessage, SenderType, TextSendReceipt
 
 
 def message(sender='甲', keyword='符文', chat='群', wxid='wx_a'):
@@ -13,6 +14,7 @@ def message(sender='甲', keyword='符文', chat='群', wxid='wx_a'):
 def bot():
     b = WeChatBot.__new__(WeChatBot)
     b.fixed_flow = Mock()
+    b._fixed_flow_receipts = {}
     b.fixed_flow.match.side_effect = lambda m, **kwargs: m.text.split()[-1]
     b.fixed_flow.reply.return_value = '符文攻略\nhttps://archero2hub.com/zh/rune'
     b.generator = Mock()
@@ -67,3 +69,22 @@ def test_other_sender_same_group_is_repeat():
     b._handle_fixed_flow('群', [message(sender='乙', wxid='wx_b')], 2)
     b._send_text.assert_called_with('群', '回复过啦，请看上面的消息')
     assert b.fixed_flow.reply.call_count == 1
+
+
+@pytest.mark.parametrize("same_request", [True, False])
+def test_fixed_flow_receipt_belongs_to_original_request(same_request):
+    b = bot()
+    original = message()
+    reply = b.fixed_flow.reply.return_value
+    receipt = TextSendReceipt("群", reply, 100, Counter(), 1.0, 100.5)
+    b._send_text.side_effect = [ActionResult(success=False, text_receipt=receipt), ActionResult(success=True)]
+
+    b._handle_fixed_flow("群", [original], 1)
+    next_request = original if same_request else message(sender="乙", wxid="wx_b")
+    b._handle_fixed_flow("群", [next_request], 2)
+
+    if same_request:
+        b._send_text.assert_called_with("群", reply, receipt=receipt)
+    else:
+        b._send_text.assert_called_with("群", reply)
+    assert not b._fixed_flow_receipts
