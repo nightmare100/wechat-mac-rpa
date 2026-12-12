@@ -98,9 +98,9 @@ class TestReplyGenerator:
         assert "安慰、称赞或接住夸奖" in guard
         assert "在正文自然叫一次" in guard
         assert "普通闲聊和简短接话默认省略称呼" in guard
-        assert "独立称呼放在句首时用逗号" in guard
+        assert "独立称呼放在句首时紧跟中文逗号" in guard
         assert "个人档案中有当前群其他成员实际使用的记录" in guard
-        assert "本轮没有可用的称呼提示" in guard
+        assert "这条消息没有称呼提示" in guard
         assert root.find("./context/participant_memory") is None
 
     def test_warm_group_reply_lets_model_place_the_nickname(self, monkeypatch):
@@ -132,13 +132,13 @@ class TestReplyGenerator:
         gen = ReplyGenerator(llm_client=model, memory_engine=memory, tool_registry=_TEST_TOOL_REGISTRY)
         message = ChatMessage("@团团 我排了一晚上还是没进去", "阿棠", SenderType.OTHER, "测试群")
         assert gen.generate([message], [message], is_group=True) == ["一直排着也太磨人了"]
-        assert ET.fromstring(gen.last_user_prompt).find("./session/warm_reply_name") is None
+        assert ET.fromstring(gen.last_user_prompt).find("./unread/message/warm_reply_name") is None
 
         memory.get_user_address.return_value = "棠哥"
         for body in ("不愧是棠哥", "神了棠哥", "棠哥牛逼", "可怜的棠哥，这也太磨人了"):
             model.reply = f"@阿棠 {body}"
             assert gen.generate([message], [message], is_group=True) == [body]
-            assert ET.fromstring(gen.last_user_prompt).findtext("./session/warm_reply_name") == "棠哥"
+            assert ET.fromstring(gen.last_user_prompt).findtext("./unread/message/warm_reply_name") == "棠哥"
         memory.get_user_address.assert_called_with("阿棠", "测试群")
 
         model.reply = "@阿棠 棠哥：这回是真够折腾的"
@@ -147,11 +147,7 @@ class TestReplyGenerator:
         previous = ChatMessage("棠哥，等了一晚上是挺磨人的", "自己", SenderType.SELF, "测试群")
         model.reply = "@阿棠 难怪你都困了"
         assert gen.generate([message], [previous, message], is_group=True) == ["难怪你都困了"]
-        assert ET.fromstring(gen.last_user_prompt).find("./session/warm_reply_name") is None
-
-        other = ChatMessage("我也在排", "小舟", SenderType.OTHER, "测试群")
-        assert gen.generate([other, message], [other, message], is_group=True) == ["难怪你都困了"]
-        assert ET.fromstring(gen.last_user_prompt).find("./session/warm_reply_name") is None
+        assert ET.fromstring(gen.last_user_prompt).find("./unread/message/warm_reply_name") is None
 
         model.warm = False
         assert gen.generate([message], [message], is_group=True) == ["难怪你都困了"]
@@ -160,7 +156,7 @@ class TestReplyGenerator:
         model.warm = True
         model.reply = "@阿棠 可怜的棠哥，这也太磨人了"
         assert gen.generate([message], [message], is_group=True) == ["可怜的棠哥，这也太磨人了"]
-        assert ET.fromstring(gen.last_user_prompt).findtext("./session/warm_reply_name") == "棠哥"
+        assert ET.fromstring(gen.last_user_prompt).findtext("./unread/message/warm_reply_name") == "棠哥"
         assert "<available_skills>" not in model.routing_prompts[-1]
         assert gen.last_loaded_skills == []
 
@@ -169,6 +165,72 @@ class TestReplyGenerator:
         model.reply = "@阿棠 一直排着也太磨人了"
         assert gen.generate([message], [message], is_group=True) == ["一直排着也太磨人了"]
         assert len(model.routing_prompts) == calls
+
+    def test_group_style_and_address_follow_each_reply_source(self, monkeypatch):
+        monkeypatch.setenv("BOT_AT_KEYWORD", "团团")
+        monkeypatch.setenv("FORCE_SKILL", "")
+        memory = Mock()
+        memory.get_user_address.side_effect = lambda sender, group: {"阿棠": "棠哥", "小舟": "舟哥"}[sender]
+        memory.get_user_brief.return_value = memory.get_group_memory.return_value = ""
+        model = Mock(last_thinking="")
+        model.chat.side_effect = [
+            json.dumps({"routes": [
+                {"index": 2, "skills": ["answering_questions"], "warm_address": False},
+                {"index": 1, "skills": ["handling_praise"], "warm_address": True},
+            ]}),
+            json.dumps({"replies": ["九点集合", "棠哥：第一次就打过了呀"], "reply_to": [2, 1]}),
+        ]
+        gen = ReplyGenerator(llm_client=model, tool_registry=_TEST_TOOL_REGISTRY, memory_engine=memory)
+        gen.enable_skills = True
+        gen.enable_react_tools = gen.enable_self_refine = False
+        batch = [
+            ChatMessage("@团团 第一次单人打过了！", "阿棠", SenderType.OTHER, "测试群", sender_wxid="wx_a"),
+            ChatMessage("@团团 集合几点？", "小舟", SenderType.OTHER, "测试群", sender_wxid="wx_b"),
+        ]
+
+        assert gen.generate(batch, batch, is_group=True) == ["九点集合", "棠哥，第一次就打过了呀"]
+        assert gen.last_reply_source_messages == [batch[1], batch[0]]
+        assert model.chat.call_count == 2
+        router = ET.fromstring(model.chat.call_args_list[0].kwargs["messages"][-1]["content"])
+        assert [m.get("index") for m in router.findall("./conversation/unread/message")] == ["1", "2"]
+        prompt = ET.fromstring(gen.last_user_prompt)
+        first, second = prompt.findall("./unread/message")
+        assert first.findtext("warm_reply_name") == "棠哥"
+        assert second.find("warm_reply_name") is None
+        assert {skill.get("name"): skill.get("for_unread") for skill in prompt.findall("./active_skill")} == {
+            "handling_praise": "1", "answering_questions": "2",
+        }
+
+    def test_group_prompt_attaches_only_the_confirmed_reply_for_each_followup(self, monkeypatch):
+        monkeypatch.setenv("BOT_AT_KEYWORD", "团团")
+        monkeypatch.setenv("BOT_NAME", "团团")
+        gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)
+        first = ChatMessage("@团团 我这组去哪集合", "松果", SenderType.OTHER, "测试群", sender_wxid="wx_a")
+        second = ChatMessage("@团团 我这组房间口令呢", "松果", SenderType.OTHER, "测试群", sender_wxid="wx_b")
+        gen.record_group_reply_delivery("测试群", first, "到青竹碰头", False, [first])
+        gen.record_group_reply_delivery("测试群", second, "口令是白露", False, [second])
+        first_followup = ChatMessage("就是，得去哪儿来着", "改名的甲", SenderType.OTHER, "测试群", sender_wxid="wx_a")
+        second_followup = ChatMessage("确实，我记不住口令", "松果", SenderType.OTHER, "测试群", sender_wxid="wx_b")
+        unrelated = ChatMessage("就是，再说一遍嘛", "松果", SenderType.OTHER, "测试群", sender_wxid="wx_c")
+        new_topic = ChatMessage("对了，明天有人打本吗", "改名的甲", SenderType.OTHER, "测试群", sender_wxid="wx_a")
+        quote = ChatMessage("刚说的那句呢", "松果", SenderType.OTHER, "测试群", quoted_text="团团：听见了")
+        others = ChatMessage("@会长 几点开打", "路人", SenderType.OTHER, "测试群")
+        named = ChatMessage("团团也去吗", "路人", SenderType.OTHER, "测试群")
+        unread = [first_followup, unrelated, second_followup, second, new_topic, quote, others, named]
+
+        prompt = ET.fromstring(gen._build_user_prompt(unread, unread, is_group=True))
+        items = prompt.findall("./unread/message")
+        assert [m.get("reply_route") for m in items] == [
+            "followup", "chime", "followup", "at", "chime", "quote", "other", "named",
+        ]
+        assert gen.direct_reply_triggers("测试群", unread, unread) == [
+            first_followup, second_followup, second, quote, named,
+        ]
+        assert [m.findtext("./followup_context/bot_reply") for m in items] == [
+            "到青竹碰头", None, "口令是白露", None, None, None, None, None,
+        ]
+        assert items[0].findtext("./followup_context/member_message") == first.text
+        assert items[2].findtext("./followup_context/member_message") == second.text
 
     def test_same_display_name_with_different_wxids_hides_personal_memory(self, monkeypatch):
         monkeypatch.setattr("src.reply.generator.AT_KEEP_RATE", 0)
@@ -185,7 +247,7 @@ class TestReplyGenerator:
             model.chat.return_value = json.dumps({"replies": ["排好久真磨人"], "reply_to": [ref]})
             assert generator.generate(batch, [original, target], is_group=True) == ["排好久真磨人"]
             root = ET.fromstring(generator.last_user_prompt)
-            assert root.find("./session/warm_reply_name") is None
+            assert root.find("./unread/message/warm_reply_name") is None
             assert root.find("./context/participant_memory") is None
             assert generator.last_reply_source_messages == [target]
         memory.get_user_address.assert_not_called()

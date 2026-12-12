@@ -11,6 +11,7 @@
     <rule>不需要回复时返回空 replies。</rule>
   </requirements>
   <output_schema>{"replies":["修改后的回复1","修改后的回复2"]}</output_schema>
+  <group_output_schema>{"replies":["修改后的回复"],"reply_to":[2]}</group_output_schema>
   <output_rules>
     <rule>回复条数遵守当前人设约定（不超过上限）。</rule>
     <rule>群聊每条改写保留原来的 reply_to 序号和顺序。可以删除某条回复及其序号；不要新增回复或换到另一条未读消息。</rule>

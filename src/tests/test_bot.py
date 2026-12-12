@@ -744,7 +744,7 @@ class TestWeChatBot:
         bot.tick()
 
         unread = ElementTree.fromstring(bot.generator.last_user_prompt).find("./unread/message")
-        assert unread.get("reply_route") == "direct" and unread.get("handled") == "false"
+        assert unread.get("reply_route") == "quote" and unread.get("handled") == "false"
         assert quote.replied and quote.reply_text == "九点"
 
     def test_failed_image_enrichment_keeps_unanswered_mention(self, bot, monkeypatch):

@@ -117,7 +117,7 @@ def test_live_same_name_members_do_not_share_a_profile_address(generator, caplog
     result = _check_turn(generator, caplog, "同名成员安慰场景", batch, [ref], history=history)
 
     prompt = ElementTree.fromstring(generator.last_user_prompt)
-    assert prompt.find("./session/warm_reply_name") is None
+    assert prompt.find("./unread/message/warm_reply_name") is None
     assert prompt.find("./context/participant_memory") is None
     assert "小松" not in result[ref]
     memory.get_user_address.assert_not_called()
@@ -160,6 +160,43 @@ def test_live_followup_stays_on_topic(generator, caplog, switch_topic):
         generator, caplog, "接原话或切换话题", [_message(text, "松果", "wx_a")],
         [] if switch_topic else [1], history=[seed, _own_message(answer)],
     )
+
+
+def test_live_followup_uses_its_confirmed_reply_anchor(generator, caplog):
+    seed = _message("@团团 我这组的房间口令是什么？", "松果", "wx_a")
+    answer = "你这组的口令是青竹。"
+    generator.record_group_reply_delivery(_GROUP, seed, answer, False, [seed])
+    generator.chime_in_last[_GROUP] = time.time()
+    history = [_own_message("纸条，你那组的口令是白露。")]
+    batch = [_message("就是，我这组的口令再说一次呗？", "松果", "wx_a")]
+
+    result = _check_turn(generator, caplog, "续聊从已发送原话恢复口令", batch, [1], history=history)
+    item = ElementTree.fromstring(generator.last_user_prompt).find("./unread/message")
+    assert item.get("reply_route") == "followup"
+    assert item.findtext("./followup_context/bot_reply") == answer
+    assert "青竹" in result[1] and "白露" not in result[1]
+
+
+def test_live_mixed_group_styles_keep_address_on_the_praise(generator, caplog, monkeypatch):
+    monkeypatch.setenv("FORCE_SKILL", "")
+    memory = Mock()
+    memory.get_user_address.side_effect = lambda name, chat: {"松果": "松哥", "纸条": "纸哥"}[name]
+    memory.get_user_brief.return_value = memory.get_group_memory.return_value = ""
+    generator.memory_engine = memory
+    generator.enable_skills = True
+    history = [_message("今晚集合时间定在九点。", "组织者", "wx_host")]
+    batch = [
+        _message("@团团 我终于第一次单人打过通天塔了！整整试了一下午，太开心了！", "松果", "wx_a"),
+        _message("@团团 所以今晚几点集合？", "纸条", "wx_b"),
+    ]
+
+    result = _check_turn(generator, caplog, "同批按各自场景祝贺和回答", batch, [1, 2], history=history)
+    prompt = ElementTree.fromstring(generator.last_user_prompt)
+    first, second = prompt.findall("./unread/message")
+    assert first.findtext("warm_reply_name") == "松哥"
+    assert second.find("warm_reply_name") is None
+    assert "松哥" in result[1]
+    assert ("九点" in result[2] or "9点" in result[2]) and not any(name in result[2] for name in ("松哥", "纸哥"))
 
 
 @pytest.mark.parametrize("cooldown", [False, True], ids=["allowed", "cooldown"])

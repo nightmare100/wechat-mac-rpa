@@ -88,7 +88,7 @@ def test_followup_window_does_not_promote_new_image_or_new_topic(monkeypatch):
     question = _m("既梦", "这个PK也可以用吧")
     gen.llm_client.content = '{"replies":["@既梦 这个我不太懂 问朧月比较准"]}'
     assert gen.generate([image, question], [image, question], is_group=True) == []
-    assert "<followup_candidates>" not in gen.last_user_prompt
+    assert "<followup_context>" not in gen.last_user_prompt
     assert gen.direct_reply_triggers("群", [question], [image, question]) == []
     assert _run(gen, _m("既梦", "这件法袍适合PK吗")) == []
 
