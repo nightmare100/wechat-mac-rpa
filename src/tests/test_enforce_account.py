@@ -609,22 +609,27 @@ def test_guild_report_merges_multiple_guilds_into_same_day_workbook_with_min_she
         book.close()
 
 
-def test_business_menu_option_3_ends_session(tmp_path):
-    for choice in ("3",):
-        cli = FakeCli([
-            EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
-            EnforceCliResult(0, {"ok": True, "account": {"NickName": "阿弓", "Uid": "u_1"}}, "", ""),
-        ])
-        flow, sent, sent_files = _make_example_flow(cli, tmp_path)
-        assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-        assert flow.handle("测试群", [make_msg(2, "1")]) is True
-        assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
-        assert flow._sessions
-
-        assert flow.handle("测试群", [make_msg(4, choice)]) is True
-        assert "结束" in sent[-1]
-        assert not sent_files
-        assert not flow._sessions
+def test_business_menu_vip_placeholder_returns_to_menu_then_can_exit(tmp_path):
+    cli = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(0, {"ok": True}, "", ""),
+    ])
+    flow, sent, sent_files = _make_example_flow(cli, tmp_path)
+    assert flow.handle("测试群", [
+        make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"),
+    ])
+    menu = sent[-1]
+    assert menu.index("2. 刷图") < menu.index("3. 清理每日任务(VIP)-未开发") < menu.index("4. 结束会话")
+    login_calls = cli.calls.copy()
+    assert flow.handle("测试群", [make_msg(4, "3")])
+    assert "暂未开放" in sent[-2]
+    assert sent[-1] == menu
+    assert flow._sessions
+    assert cli.calls == login_calls
+    assert not sent_files
+    assert flow.handle("测试群", [make_msg(5, "4")])
+    assert "已结束本次会话" in sent[-1]
+    assert not flow._sessions
 
 
 @pytest.mark.parametrize(("selection", "runs_args"), [("69 2", ["--runs", "2"]), ("69", [])])

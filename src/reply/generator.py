@@ -72,6 +72,15 @@ def _apply_emoji_cooldown(replies: List[str], history: List[ChatMessage],
 AT_KEEP_RATE = 0.25
 _UNKNOWN_SENDERS = {"未知", "未知昵称", "[未知]", "群成员昵称"}
 _LEADING_AT_RE = re.compile(r"^@(\S+)\s+")
+_OTHER_MENTION_RE = re.compile(r"(?:^|[\s，,。！？!?.：:])@[^\s@]")
+_OTHER_VOCATIVE_RE = re.compile(r"^(?:副会长|会长|团长|队长|群主|管理员)\s*[,，:：、]")
+_THIRD_PARTY_PRAISE_RE = re.compile(
+    r"^(?:副会长|会长|团长|队长|群主|管理员)\s*这(?:个|波|把|次|手)(?:操作)?"
+    r"\s*(?:真|确实|有点|太|好|挺|真是)+(?:牛|稳|厉害|强|猛|离谱|帅|绝)"
+)
+_NEW_TOPIC_RE = re.compile(r"^(?:对了|另外|顺便问|换个话题|问个别的)")
+_EXPLICIT_CONTINUATION_RE = re.compile(r"^(?:说回刚才|接着刚才|还是刚才那张|就是刚才那张)")
+_CONTINUATION_OPENER_RE = re.compile(r"^(?:就是|确实|也是|可不是|没错|哈哈+|嘿嘿+|对[啊呀诶]|嗯+[，,。！!\s]|嗯+$)")
 
 
 def _apply_at_policy(replies: List[str], keep_rate: Optional[float] = AT_KEEP_RATE,
@@ -153,6 +162,22 @@ def _quotes_self(msg: ChatMessage, history: List[ChatMessage]) -> bool:
     return False
 
 
+def _is_other_directed(msg: ChatMessage, history: List[ChatMessage]) -> bool:
+    text = (msg.text or "").strip()
+    if msg.is_at_me or is_at_bot(text) or _quotes_self(msg, history):
+        return False
+    return bool(
+        (msg.quoted_text or "").strip()
+        or _OTHER_MENTION_RE.search(text)
+        or _OTHER_VOCATIVE_RE.match(text)
+        or _THIRD_PARTY_PRAISE_RE.match(text)
+    )
+
+
+def _topic_text(text: str) -> str:
+    return re.sub(r"[\W_]+", "", _LEADING_AT_RE.sub("", text)).casefold()
+
+
 class FollowupTracker:
     def __init__(self, rounds: Tuple[int, int] = FOLLOWUP_ROUNDS, ttl: float = FOLLOWUP_TTL_SECONDS,
                  randint: Callable[[int, int], int] = random.randint, now: Callable[[], float] = time.time,
@@ -164,7 +189,7 @@ class FollowupTracker:
         self.chime_ttl = chime_ttl
         self.max_other_messages = max_other_messages
         self.keyword_targets: Dict[str, set] = {}  # 仅明确 @Bot/引用 Bot 建立的检索资格
-        self.threads: Dict[str, Dict[str, list]] = {}  # chat -> sender -> [remaining, opened_at, ttl]
+        self.threads: Dict[str, Dict[str, list]] = {}  # chat -> sender -> [remaining, opened_at, ttl, topic]
 
     def _find(self, chat: str, sender: str) -> Optional[str]:
         return next((k for k in self.threads.get(chat, {}) if _same_person(k, sender)), None)
@@ -202,6 +227,46 @@ class FollowupTracker:
         eligible = self.keyword_targets.get(chat, set())
         return [(sender, rounds) for sender, rounds in self.candidates(chat, history=history) if sender in eligible]
 
+    def message_candidates(
+        self, chat: str, messages: List[ChatMessage], history: List[ChatMessage],
+    ) -> List[Tuple[ChatMessage, str, int]]:
+        if not messages:
+            return []
+        candidates = self.candidates(chat, history=history)
+        if not candidates:
+            return []
+        last_self = next((i for i in range(len(history) - 1, -1, -1)
+                          if history[i].sender_type == SenderType.SELF), None)
+        recent = history[last_self + 1:] if last_self is not None else history[-len(messages) - 2:]
+        new_images = {
+            m.sender for m in [*recent, *messages]
+            if m.sender_type == SenderType.OTHER and m.message_type == "image"
+        }
+        result = []
+        for msg in messages:
+            text = (msg.text or "").strip()
+            if msg.message_type not in ("text", "") or not text or _NEW_TOPIC_RE.match(text):
+                continue
+            if _is_other_directed(msg, history):
+                continue
+            entry = next(((s, rounds) for s, rounds in candidates if _same_person(msg.sender, s)), None)
+            if entry is None:
+                continue
+            sender, rounds = entry
+            if _EXPLICIT_CONTINUATION_RE.match(text):
+                result.append((msg, sender, rounds))
+                continue
+            if any(_same_person(sender, author) for author in new_images):
+                continue
+            state = self.threads[chat][sender]
+            anchor = state[3] if len(state) >= 4 else ""
+            topic = _topic_text(text)
+            if _CONTINUATION_OPENER_RE.match(text) or (
+                anchor and SequenceMatcher(None, topic, anchor).find_longest_match().size >= 3
+            ) or (len(topic) >= 4 and topic[:2] in anchor and topic[:2] not in {"这个", "那个", "今天", "可以"}):
+                result.append((msg, sender, rounds))
+        return result
+
     def record(self, chat: str, unreplied: List[ChatMessage], replies: List[str], fresh_targets=(),
                history: Optional[List[ChatMessage]] = None) -> None:
         """fresh_targets：放行的主动插话对象，给独立短窗口和较少轮数；消费轮数时不刷新 TTL。"""
@@ -216,6 +281,8 @@ class FollowupTracker:
             key = self._find(chat, target)
             fresh = any(_same_person(target, f) for f in fresh_targets)
             triggered = any(mentions_bot(u.text) or _quotes_self(u, history or []) for u in msgs)
+            source_text = " ".join(u.text or "" for u in msgs if u.message_type in ("text", ""))
+            topic = _topic_text(source_text) + " " + _topic_text(reply)
             if fresh or triggered:
                 eligible = self.keyword_targets.setdefault(chat, set())
                 # 主动插话不能建立关键词检索资格；资格只来自明确 @ 或引用我。
@@ -233,13 +300,13 @@ class FollowupTracker:
                 entry_ttl = self.ttl if triggered else self.chime_ttl
                 assigned = self.randint(*rounds)
                 if assigned > 0:
-                    chat_threads[target] = [assigned, self.now(), entry_ttl]
+                    chat_threads[target] = [assigned, self.now(), entry_ttl, topic]
             elif key and chat_threads[key][0] > 0:
                 entry = chat_threads[key]
                 entry_ttl = entry[2] if len(entry) >= 3 else self.ttl
                 remaining = entry[0] - 1
                 if remaining > 0:
-                    chat_threads[key] = [remaining, entry[1], entry_ttl]
+                    chat_threads[key] = [remaining, entry[1], entry_ttl, topic]
                 else:
                     del chat_threads[key]
                     self.keyword_targets.get(chat, set()).discard(key)
@@ -1504,16 +1571,9 @@ class ReplyGenerator:
         ]
 
     @staticmethod
-    def _is_at_other_only(msgs: List[ChatMessage]) -> bool:
-        """判断目标消息是否全都是定向 @别人（非 @我）的对话，避免主动插话替别人接话。"""
-        text_msgs = [m for m in msgs if (m.text or "").strip()]
-        if not text_msgs:
-            return False
-        at_pattern = re.compile(r"(?:^|[\s，,。！？!?.：:])@[^\s@]")
-        return all(
-            bool(at_pattern.search(m.text or "")) and not m.is_at_me and not is_at_bot(m.text)
-            for m in text_msgs
-        )
+    def _all_text_directed_elsewhere(msgs: List[ChatMessage], history: List[ChatMessage]) -> bool:
+        text_msgs = [m for m in msgs if m.message_type in ("text", "") and (m.text or "").strip()]
+        return bool(text_msgs) and all(_is_other_directed(m, history) for m in text_msgs)
 
     @staticmethod
     def _is_unresolved_image_with_short_text(
@@ -1558,7 +1618,7 @@ class ReplyGenerator:
             msgs = msgs or unreplied
             if self._has_reply_trigger(chat_name, msgs, history):
                 continue
-            if self._is_at_other_only(msgs):
+            if self._all_text_directed_elsewhere(msgs, history or []):
                 continue
             pairs.append((idx, msgs))
         return pairs
@@ -1583,7 +1643,7 @@ class ReplyGenerator:
             if self._has_reply_trigger(chat_name, msgs, history):
                 if direct_on:
                     kept.append(reply)
-            elif self._is_at_other_only(msgs):
+            elif self._all_text_directed_elsewhere(msgs, history or []):
                 dropped_at_other.append(reply)
             elif allowed:
                 kept.append(reply)
@@ -1596,7 +1656,7 @@ class ReplyGenerator:
             self.chime_in_last[chat_name] = time.time()
         if dropped_at_other:
             self.last_chime_in_dropped = True
-            _logger.info("[ChimeIn] '%s' 目标消息为 @别人，丢弃主动插话: %s", chat_name, dropped_at_other)
+            _logger.info("[ChimeIn] '%s' 目标消息指向他人，丢弃主动插话: %s", chat_name, dropped_at_other)
         if dropped:
             self.last_chime_in_dropped = True
             if not chime_on:
@@ -1615,15 +1675,16 @@ class ReplyGenerator:
         history: Optional[List[ChatMessage]] = None,
     ) -> List[ChatMessage]:
         """返回有明确直接触发（@我、提到我、引用我、followup 接话）的未读消息子集；纯主动插话返回空列表。"""
-        candidates = [s for s, _ in self.followup.candidates(chat_name, history=history)]
         hist = history or []
+        followup_ids = {id(m) for m, _, _ in self.followup.message_candidates(chat_name, unreplied, hist)}
         return [
             m
             for m in unreplied
             if m.is_at_me
-            or mentions_bot(m.text)
+            or is_at_bot(m.text)
             or _quotes_self(m, hist)
-            or any(_same_person(m.sender, s) for s in candidates)
+            or (mentions_bot(m.text) and not _is_other_directed(m, hist))
+            or id(m) in followup_ids
         ]
 
     def _has_reply_trigger(self, chat_name: str, unreplied: List[ChatMessage],
@@ -2204,9 +2265,12 @@ class ReplyGenerator:
         sections.append("<unread>\n" + "\n".join(unread_items) + "\n</unread>")
 
         if is_group:
+            candidate_rounds = {
+                s: r for _, s, r in self.followup.message_candidates(chat_name, unreplied, all_messages)
+            }
             followup_items = [
                 f'<candidate sender="{xml_escape(s, quote=True)}" remaining_rounds="{r}"/>'
-                for s, r in self.followup.candidates(chat_name, history=all_messages)
+                for s, r in candidate_rounds.items()
             ]
             if followup_items:
                 sections.append("<followup_candidates>\n" + "\n".join(followup_items) + "\n</followup_candidates>")

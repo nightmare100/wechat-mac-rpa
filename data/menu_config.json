@@ -101,6 +101,12 @@
         },
         {
           "key": "3",
+          "aliases": ["清理每日任务", "清理每日任务(VIP)", "清理每日任务(VIP)-未开发"],
+          "label": "清理每日任务(VIP)-未开发",
+          "next": "reply_vip_daily_unavailable"
+        },
+        {
+          "key": "4",
           "aliases": ["结束会话", "结束"],
           "label": "结束会话",
           "next": "reply_end_session"
@@ -126,6 +132,11 @@
         "retry": "input_farm_stage",
         "error": "business_menu"
       }
+    },
+    "reply_vip_daily_unavailable": {
+      "type": "reply",
+      "text": "清理每日任务(VIP) 暂未开放。",
+      "next": "business_menu"
     },
     "reply_end_session": {
       "type": "reply",

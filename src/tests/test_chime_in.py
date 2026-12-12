@@ -56,6 +56,40 @@ def test_cooldown_does_not_drop_followup_reply():
     assert _run(gen, _m("得闲射击", "哈哈 运气好"))
 
 
+def test_third_party_praise_with_screenshot_does_not_start_chime_in():
+    gen = _gen('{"replies":["@既梦 会长确实稳呀"],"chime_in":true}')
+    image = _m("既梦", "[图片]")
+    image.message_type = "image"
+    image.image_description = "通天塔挑战界面"
+    text = _m("既梦", "会长这个有点牛啊")
+    assert gen.generate([image, text], [image, text], is_group=True) == []
+    assert gen.chime_in_allowed("群")
+    assert gen.followup.candidates("群") == []
+
+
+def test_followup_window_does_not_promote_new_image_or_new_topic(monkeypatch):
+    monkeypatch.setenv("BOT_AT_KEYWORD", "囡囡")
+    gen = _gen('{"replies":["@既梦 通天塔这层确实难"],"chime_in":true}')
+    assert _run(gen, _m("既梦", "刚打过通天塔"))
+    assert not gen.chime_in_allowed("群")
+
+    image = _m("既梦", "[图片]")
+    image.message_type = "image"
+    image.image_description = "天启法袍装备详情"
+    question = _m("既梦", "这个PK也可以用吧")
+    gen.llm_client.content = '{"replies":["@既梦 这个我不太懂 问朧月比较准"]}'
+    assert gen.generate([image, question], [image, question], is_group=True) == []
+    assert "<followup_candidates>" not in gen.last_user_prompt
+    assert gen.direct_reply_triggers("群", [question], [image, question]) == []
+    assert _run(gen, _m("既梦", "这件法袍适合PK吗")) == []
+
+    gen.llm_client.content = '{"replies":["@既梦 这层确实难"]}'
+    assert _run(gen, _m("既梦", "通天塔下一层更难"))
+    gen.llm_client.content = '{"replies":["@既梦 这件法袍的PK效果我不确定"]}'
+    question.text = "@囡囡 这件法袍适合PK吗"
+    assert gen.generate([image, question], [image, question], is_group=True) == ["这件法袍的PK效果我不确定"]
+
+
 def test_cooldown_does_not_drop_named_or_at_reply():
     gen = _gen()
     _run(gen, _m("得闲射击", "100 抽 5 件套"))
@@ -194,12 +228,12 @@ def test_quote_by_other_author_is_not_self_even_with_identical_content():
     assert gen.generate([msg], [own, msg], is_group=True) == []
 
 
-def test_quoting_others_when_allowed_starts_chime_cooldown():
+def test_quoting_others_when_allowed_does_not_start_chime_cooldown():
     gen = _gen('{"replies":["@相缺 好哒"]}')
     msg = _m("相缺", "确实")
     msg.quoted_text = "李桑: 今天手气不错"
-    assert _run(gen, msg)
-    assert not gen.chime_in_allowed("群")
+    assert _run(gen, msg) == []
+    assert gen.chime_in_allowed("群")
 
 
 @pytest.mark.parametrize(

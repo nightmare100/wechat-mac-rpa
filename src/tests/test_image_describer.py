@@ -172,7 +172,7 @@ def test_target_image_in_batch_and_recent_history_and_ignores_other_sender(monke
     assert vlm_client.chat.completions.create.call_count == 1
 
 
-def test_target_followup_triggers_image_recognition(monkeypatch, tmp_path: Path):
+def test_new_image_requires_address_or_explicit_continuation(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("ENABLE_IMAGE_UNDERSTANDING", "1")
     monkeypatch.setenv("BOT_NAME", "小糯米")
     monkeypatch.setenv("BOT_AT_KEYWORD", "小糯米")
@@ -191,6 +191,11 @@ def test_target_followup_triggers_image_recognition(monkeypatch, tmp_path: Path)
     alice_img = _img_msg("Alice", media_url="/media/f1", server_id="f1", create_time=1010)
 
     count = bot._enrich_target_images("弓箭2战神公会", [alice_img], [prev_alice, self_msg, alice_img], is_group=True)
+    assert count == 0
+    reader.assert_not_called()
+    continuation = _txt_msg("接着刚才，这是我的魔物得分", "Alice", create_time=1011)
+    batch = [alice_img, continuation]
+    count = bot._enrich_target_images("弓箭2战神公会", batch, [prev_alice, self_msg, *batch], is_group=True)
     assert count == 1
     assert alice_img.image_description == "魔物得分结算图"
 

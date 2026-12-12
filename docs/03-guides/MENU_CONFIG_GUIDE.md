@@ -183,7 +183,9 @@ flowchart TD
     BM -->|"1 / 工会魔物信息获取"| GR["command: game.guild_report (--http) -> 结束"]
     BM -->|"2 / 刷图(指定关卡)"| FI["输入关卡编号与可选次数"]
     FI --> FC["校验 6 分钟关卡 -> 后台执行 batch-combat -> 回报结果"]
-    BM -->|"3 / 结束会话"| EEND["reply: reply_end_session -> 结束"]
+    BM -->|"3 / 清理每日任务(VIP)-未开发"| VIP["提示暂未开放"]
+    VIP --> BM
+    BM -->|"4 / 结束会话"| EEND["reply: reply_end_session -> 结束"]
 ```
 
 ---
