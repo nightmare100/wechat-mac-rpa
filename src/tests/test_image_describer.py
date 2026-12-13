@@ -172,7 +172,7 @@ def test_target_image_in_batch_and_recent_history_and_ignores_other_sender(monke
     assert vlm_client.chat.completions.create.call_count == 1
 
 
-def test_target_followup_triggers_image_recognition(monkeypatch, tmp_path: Path):
+def test_new_image_requires_address_or_explicit_continuation(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("ENABLE_IMAGE_UNDERSTANDING", "1")
     monkeypatch.setenv("BOT_NAME", "小糯米")
     monkeypatch.setenv("BOT_AT_KEYWORD", "小糯米")
@@ -186,11 +186,17 @@ def test_target_followup_triggers_image_recognition(monkeypatch, tmp_path: Path)
 
     # Bot 刚回复过 Alice，Alice 进入 followup 窗口后直接发图
     prev_alice = _txt_msg("@小糯米 我刚打完魔物", "Alice", is_at_me=True, create_time=995)
+    bot.generator.followup.now = lambda: 1000.0
     bot.generator.followup.record("弓箭2战神公会", [prev_alice], ["@Alice 打得不错呀"])
     self_msg = _txt_msg("@Alice 打得不错呀", "自己", sender_type=SenderType.SELF, create_time=1000)
     alice_img = _img_msg("Alice", media_url="/media/f1", server_id="f1", create_time=1010)
 
     count = bot._enrich_target_images("弓箭2战神公会", [alice_img], [prev_alice, self_msg, alice_img], is_group=True)
+    assert count == 0
+    reader.assert_not_called()
+    continuation = _txt_msg("接着刚才，这是我的魔物得分", "Alice", create_time=1011)
+    batch = [alice_img, continuation]
+    count = bot._enrich_target_images("弓箭2战神公会", batch, [prev_alice, self_msg, *batch], is_group=True)
     assert count == 1
     assert alice_img.image_description == "魔物得分结算图"
 
@@ -271,7 +277,7 @@ def test_chime_in_image_enricher_triggers_regen_and_respects_cooldown(monkeypatc
 
     # 1) 首轮决定插话 -> 触发识图 -> 二次投喂带图片描述的 prompt -> 返回看懂图后的新回复
     img = _img_msg("既梦", server_id="img_1", chat_name="弓箭2战神公会")
-    text = ChatMessage(text="亏麻了", sender="既梦", sender_type=SenderType.OTHER, chat_name="弓箭2战神公会")
+    text = _txt_msg("亏麻了", "既梦", wxid=img.sender_wxid)
     llm = _SeqLLM([
         '{"replies": ["@既梦 怎么啦"], "chime_in": true}',
         '{"replies": ["@既梦 刷了十次都没出红 确实心疼"], "chime_in": true}',
@@ -302,11 +308,12 @@ def test_chime_in_image_enricher_triggers_regen_and_respects_cooldown(monkeypatc
     assert "内容未解析" in llm.seen_user_prompts[0]
     assert "附魔十连全是紫词条没有出红" in llm.seen_user_prompts[1]
     assert replies and "出红" in replies[0]
+    gen.record_reply_sent(0, replies[0])
 
     # 2) 冷却期内另一位群友发图触发主动插话：直接跳过识图，绝不浪费 VLM
     enricher_calls.clear()
     img2 = _img_msg("许愿大王", server_id="img_2", chat_name="弓箭2战神公会")
-    text2 = ChatMessage(text="又歪了", sender="许愿大王", sender_type=SenderType.OTHER, chat_name="弓箭2战神公会")
+    text2 = _txt_msg("又歪了", "许愿大王", wxid=img2.sender_wxid)
     llm.responses = ['{"replies": ["@许愿大王 抱抱"], "chime_in": true}']
     replies2 = gen.generate(
         [img2, text2],
@@ -320,7 +327,7 @@ def test_chime_in_image_enricher_triggers_regen_and_respects_cooldown(monkeypatc
     # 3) 看懂图后模型主动撤回（返回空 replies）：不记录冷却
     gen.chime_in_last.clear()
     img3 = _img_msg("既梦", server_id="img_3", chat_name="弓箭2战神公会")
-    text3 = ChatMessage(text="搞定", sender="既梦", sender_type=SenderType.OTHER, chat_name="弓箭2战神公会")
+    text3 = _txt_msg("搞定", "既梦", wxid=img3.sender_wxid)
     llm_abort = _SeqLLM([
         '{"replies": ["@既梦 厉害呀"], "chime_in": true}',
         '{"replies": []}',
@@ -396,7 +403,7 @@ def test_chime_in_image_failure_drops_short_text_and_supports_spaced_nickname(mo
 
     # 1) 识图失败 (enriched=0) + 极短情绪词 -> 丢弃主动插话且不记冷却，记录 warning
     img_short = _img_msg("既梦", server_id="s_fail", chat_name="弓箭2战神公会")
-    text_short = ChatMessage(text="亏麻了", sender="既梦", sender_type=SenderType.OTHER, chat_name="弓箭2战神公会")
+    text_short = _txt_msg("亏麻了", "既梦", wxid=img_short.sender_wxid)
     gen = ReplyGenerator(llm_client=_SeqLLM(['{"replies": ["@既梦 怎么啦"], "chime_in": true}']))
     gen._started_at = 0
     gen.enable_skills = False
@@ -419,12 +426,7 @@ def test_chime_in_image_failure_drops_short_text_and_supports_spaced_nickname(mo
 
     # 2) 识图失败 (enriched=0) + 文字信息充足 -> 保留原回复
     img_long = _img_msg("既梦", server_id="l_fail", chat_name="弓箭2战神公会")
-    text_long = ChatMessage(
-        text="刚才连抽十次终于凑齐三混装备太爽了",
-        sender="既梦",
-        sender_type=SenderType.OTHER,
-        chat_name="弓箭2战神公会",
-    )
+    text_long = _txt_msg("刚才连抽十次终于凑齐三混装备太爽了", "既梦", wxid=img_long.sender_wxid)
     gen2 = ReplyGenerator(llm_client=_SeqLLM(['{"replies": ["@既梦 恭喜凑齐呀"], "chime_in": true}']))
     gen2._started_at = 0
     gen2.enable_skills = False
@@ -441,8 +443,8 @@ def test_chime_in_image_failure_drops_short_text_and_supports_spaced_nickname(mo
 
     # 3) 含空格昵称精准定位目标 + 记录 chime_in_image_enriched trace 事件
     img_a = _img_msg("Alice Bob", server_id="sp_1", chat_name="弓箭2战神公会")
-    txt_a = ChatMessage(text="出货了", sender="Alice Bob", sender_type=SenderType.OTHER, chat_name="弓箭2战神公会")
-    img_b = _img_msg("路人甲", server_id="sp_2", chat_name="弓箭2战神公会")
+    txt_a = _txt_msg("出货了", "Alice Bob", wxid=img_a.sender_wxid)
+    img_b = _img_msg("路人甲", wxid="wxid_other", server_id="sp_2", chat_name="弓箭2战神公会")
     seen_targets = []
 
     def _enrich_spaced(chat_name, target_msgs, unreplied, all_msgs):

@@ -47,9 +47,10 @@ import json
 import logging
 import random
 import time
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, ContextManager, Optional
 
 from src.action.voice_sender import DEFAULT_MOOD, MOODS, build_tts_input
 from src.models.base import ActionResult
@@ -257,12 +258,13 @@ class ScheduledPusher:
         self,
         groups: list[str],
         open_chat: Callable[[str], bool],
-        send: Callable[[str, str], ActionResult],
+        send: Callable[..., ActionResult],
         config_path: Path = CONFIG_PATH,
         state_path: Path = STATE_PATH,
         sleep: Callable[[float], None] = time.sleep,
         send_voice: Callable[[VoiceLine], ActionResult] | None = None,
         last_activity: Callable[[str], Optional[float]] | None = None,
+        window_lock: ContextManager | None = None,
     ):
         self.groups = groups
         self.open_chat = open_chat
@@ -271,6 +273,7 @@ class ScheduledPusher:
         self.sleep = sleep
         self.send_voice = send_voice
         self.last_activity = last_activity
+        self.window_lock = window_lock if window_lock is not None else nullcontext()
         self.schedules = load_schedules(config_path)
         self.prefixes = load_prefixes(config_path) if self.schedules else []
         self.mention_all = bool(_read_config(config_path).get("mention_all")) if self.schedules else False
@@ -348,12 +351,13 @@ class ScheduledPusher:
 
     def _push_voice(self, at: str, group: str, line: VoiceLine) -> None:
         # 语音只能发到当前窗口：重新打开并校验群标题，不通过就不发
-        if not self.open_chat(group):
-            _logger.error(f"[ScheduledPush] {at} 语音：打开群失败 '{group}'，不发语音")
-            return
         try:
             line = realize_voice_line(line, self.rate_jitter)
-            result = self.send_voice(line)
+            with self.window_lock:
+                if not self.open_chat(group):
+                    _logger.error(f"[ScheduledPush] {at} 语音：打开群失败 '{group}'，不发语音")
+                    return
+                result = self.send_voice(line)
         except Exception as e:  # 语音是附加内容，任何异常都不影响主流程
             result = ActionResult(success=False, error=str(e))
         if result.success:
@@ -362,14 +366,17 @@ class ScheduledPusher:
             _logger.error(f"[ScheduledPush] {at} 语音推送到 '{group}' 失败: {result.error} | {line}")
 
     def _send_with_retry(self, group: str, text: str) -> bool:
+        receipt = None
         for attempt in range(SEND_RETRIES + 1):
             if attempt:
                 self.sleep(random.uniform(5, 10))
-            if not self.open_chat(group):
-                _logger.warning(f"[ScheduledPush] 打开群失败 '{group}' (第 {attempt + 1} 次)")
-                continue
-            result = self.send(group, text)
+            with self.window_lock:
+                if not self.open_chat(group):
+                    _logger.warning(f"[ScheduledPush] 打开群失败 '{group}' (第 {attempt + 1} 次)")
+                    continue
+                result = self.send(group, text, receipt=receipt) if receipt else self.send(group, text)
             if result.success:
                 return True
+            receipt = getattr(result, "text_receipt", None)
             _logger.warning(f"[ScheduledPush] 发送失败 '{group}' (第 {attempt + 1} 次): {result.error}")
         return False

@@ -60,6 +60,25 @@ def test_global_consecutive_failures_exits_bot():
     assert bot.running is False
 
 
+def test_waiting_for_receipts_uses_local_budget_without_stopping_bot():
+    bot = _stub_bot(retry_limit=3, max_total=5)
+    bot._consecutive_send_failures = 4
+
+    for chat in ("群A", "群B"):
+        msg = _msg(chat=chat)
+        for attempt in range(3):
+            limit_reached = bot._record_send_outcome(
+                chat, succeeded=False, send_failed=True, unreplied=[msg],
+                awaiting_confirmation=True, now=100.0 + 60 * attempt,
+            )
+            assert limit_reached == (attempt == 2)
+            assert bot.running and bot._consecutive_send_failures == 4
+
+    assert bot.global_store.mark_replied.call_count == 2
+    bot._record_send_outcome("群C", succeeded=False, send_failed=True, unreplied=[], now=300.0)
+    assert not bot.running and bot._consecutive_send_failures == 5
+
+
 def test_success_resets_all_failure_counters():
     bot = _stub_bot(retry_limit=3, max_total=5)
     m = _msg()

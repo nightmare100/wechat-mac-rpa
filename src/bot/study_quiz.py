@@ -1,5 +1,6 @@
 """Run PDF work off the UI thread and deliver results in the requesting group."""
 
+import inspect
 import logging
 import os
 import time
@@ -56,7 +57,10 @@ class StudyQuizFlow:
             return self._reply(chat_name, "上一组题还在处理，请稍后再试。")
         self._last_answers.pop(group_key, None)
         self._origin = (chat_name, chatroom_id)
-        self._job = self._worker.submit(self._bank.generate, requests)
+        if "group_key" in inspect.signature(self._bank.generate).parameters:
+            self._job = self._worker.submit(self._bank.generate, requests, group_key=group_key)
+        else:
+            self._job = self._worker.submit(self._bank.generate, requests)
         return ""
 
     def pending_for(self, chat_name: str) -> bool:

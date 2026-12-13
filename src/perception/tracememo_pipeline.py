@@ -94,7 +94,7 @@ class TraceMemoPipeline:
         if not health.get("ok") or not health.get("ready"):
             raise TraceMemoError("TraceMemo 服务或数据库未就绪")
         version = health.get("skill", {}).get("version")
-        if version and version != "1.4.0":
+        if version and version != "1.4.1":
             raise TraceMemoError("TraceMemo API 契约版本已变化，请更新 Reader Skill 并核对接收适配器")
         groups = self.client.request("/chatroom").get("chatrooms")
         if not isinstance(groups, list):
@@ -166,6 +166,14 @@ class TraceMemoPipeline:
         if name is None:
             raise TraceMemoError("群不在 TraceMemo 监听列表中")
         return self._read_group_messages(talker, name, start_time)
+
+    def recent_group_messages_by_name(self, chat_name: str, start_time: int) -> list[ChatMessage] | None:
+        """Read an observed group's recent messages without advancing the polling cursor."""
+        target = _normalize_chat_name(chat_name)
+        for talker, name in self._targets:
+            if _normalize_chat_name(name) == target:
+                return self._read_group_messages(talker, name, start_time)
+        return None
 
     def _message(self, row, talker, name):
         if row.get("sessionId") and row["sessionId"] != talker:

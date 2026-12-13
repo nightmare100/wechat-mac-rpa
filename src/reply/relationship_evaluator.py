@@ -15,11 +15,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.models.base import ChatMessage, SenderType
+from src.models.base import ChatMessage
 from src.reply.relationship_store import (
     RelationshipEngine,
     _clean_sender_name,
-    _same_person_name,
     make_chat_key,
     make_user_key,
 )
@@ -144,6 +143,7 @@ class RelationshipEvaluator:
         *,
         chatroom_id: Optional[str] = None,
         reply_targets: Optional[List[Optional[str]]] = None,
+        reply_source_messages: Optional[List[ChatMessage]] = None,
         skip_user_keys: Optional[set] = None,
     ) -> int:
         """将本次成功发出的回复按目标分桶入队，纯内存操作不阻塞主线程。返回入队轮数。"""
@@ -154,12 +154,14 @@ class RelationshipEvaluator:
         should_wake = False
 
         # 先按目标归组本批回复
-        grouped: Dict[Tuple[str, str], Tuple[ChatMessage, List[str], List[str]]] = {}
+        grouped: Dict[Tuple[str, str], Tuple[ChatMessage, Dict[int, str], List[str]]] = {}
         for idx, reply in enumerate(replies):
             hint = reply_targets[idx] if (reply_targets and idx < len(reply_targets)) else None
-            target_msg = self.engine._reply_target_msg(reply, unreplied, target_hint=hint)
-            if target_msg is None:
+            source = reply_source_messages[idx] if reply_source_messages is not None else None
+            sender_msgs = self.engine._reply_source_messages(reply, unreplied, hint, source)
+            if not sender_msgs:
                 continue
+            target_msg = sender_msgs[-1]
             ckey = make_chat_key(
                 chat_name or target_msg.chat_name,
                 chatroom_id or getattr(target_msg, "chatroom_id", None),
@@ -172,18 +174,10 @@ class RelationshipEvaluator:
             if skip_user_keys and key in skip_user_keys:
                 continue
             if key not in grouped:
-                user_texts = [
-                    (m.text or "").strip()[:200]
-                    for m in unreplied
-                    if m.sender_type == SenderType.OTHER
-                    and (
-                        (wxid and wxid == getattr(m, "sender_wxid", None))
-                        or _same_person_name(_clean_sender_name(m.sender), _clean_sender_name(target_msg.sender))
-                    )
-                    and (m.text or "").strip()
-                ]
-                grouped[key] = (target_msg, user_texts, [])
-            grouped[key][2].append((reply or "").strip()[:200])
+                grouped[key] = (target_msg, {}, [])
+            _, user_texts, bot_replies = grouped[key]
+            user_texts.update({id(m): m.text.strip()[:200] for m in sender_msgs if (m.text or "").strip()})
+            bot_replies.append(reply.strip()[:200])
 
         with self._lock:
             for (ckey, ukey), (target_msg, user_texts, bot_replies) in grouped.items():
@@ -204,7 +198,7 @@ class RelationshipEvaluator:
                     if getattr(target_msg, "sender_wxid", None):
                         bucket.sender_wxid = target_msg.sender_wxid
 
-                user_summary = " / ".join(user_texts[-3:])
+                user_summary = " / ".join(list(user_texts.values())[-3:])
                 bot_summary = " / ".join(bot_replies[-2:])
                 bucket.turns.append((user_summary, bot_summary))
                 if len(bucket.turns) > self.max_turns_per_prompt:

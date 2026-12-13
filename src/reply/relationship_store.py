@@ -814,6 +814,9 @@ class RelationshipEngine:
         if target_hint and target_hint not in _UNKNOWN_SENDERS:
             cleaned_hint = _clean_sender_name(target_hint)
             for msg in reversed(other_msgs):
+                if _clean_sender_name(msg.sender) == cleaned_hint:
+                    return msg
+            for msg in reversed(other_msgs):
                 if _same_person_name(_clean_sender_name(msg.sender), cleaned_hint):
                     return msg
 
@@ -849,6 +852,26 @@ class RelationshipEngine:
                 unique.append(msg)
         return other_msgs[-1] if len(unique) == 1 else None
 
+    def _reply_source_messages(
+        self, reply: str, unreplied: List[ChatMessage], target_hint: Optional[str],
+        source: Optional[ChatMessage],
+    ) -> List[ChatMessage]:
+        text = (reply or "").strip()
+        if not text or text.startswith("[表情包:"):
+            return []
+        if source is not None:
+            return [source]
+        target = self._reply_target_msg(reply, unreplied, target_hint=target_hint)
+        if target is None:
+            return []
+        target_name = _clean_sender_name(target.sender)
+        return [
+            m for m in unreplied if m.sender_type == SenderType.OTHER and (
+                m.sender_wxid == target.sender_wxid if target.sender_wxid or m.sender_wxid
+                else _clean_sender_name(m.sender) == target_name
+            )
+        ]
+
     def record_replies(
         self,
         chat_name: str,
@@ -857,6 +880,7 @@ class RelationshipEngine:
         *,
         chatroom_id: Optional[str] = None,
         reply_targets: Optional[List[Optional[str]]] = None,
+        reply_source_messages: Optional[List[ChatMessage]] = None,
     ) -> Dict[Tuple[str, str], str]:
         """同步轨：在回复真正发出后记录基础 daily_chat（带最小间隔防刷分）与精准越界警戒。
 
@@ -870,9 +894,11 @@ class RelationshipEngine:
         handled_users: set = set()
         for idx, reply in enumerate(replies):
             hint = reply_targets[idx] if (reply_targets and idx < len(reply_targets)) else None
-            target_msg = self._reply_target_msg(reply, unreplied, target_hint=hint)
-            if target_msg is None:
+            source = reply_source_messages[idx] if reply_source_messages is not None else None
+            sender_msgs = self._reply_source_messages(reply, unreplied, hint, source)
+            if not sender_msgs:
                 continue
+            target_msg = sender_msgs[-1]
             ckey = make_chat_key(chat_name or target_msg.chat_name, chatroom_id or getattr(target_msg, "chatroom_id", None))
             wxid = getattr(target_msg, "sender_wxid", None)
             ukey = make_user_key(target_msg.sender, wxid)
@@ -880,14 +906,6 @@ class RelationshipEngine:
                 continue
             handled_users.add(ukey)
 
-            sender_msgs = [
-                m for m in unreplied
-                if m.sender_type == SenderType.OTHER
-                and (
-                    (wxid and wxid == getattr(m, "sender_wxid", None))
-                    or _same_person_name(_clean_sender_name(m.sender), _clean_sender_name(target_msg.sender))
-                )
-            ]
             asked_boundary = any(
                 any(word in (m.text or "") for word in _BOUNDARY_ASKS)
                 for m in sender_msgs

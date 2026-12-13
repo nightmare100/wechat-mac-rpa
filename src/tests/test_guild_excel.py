@@ -14,6 +14,28 @@ def message(**fields):
     return replace(base, **fields)
 
 
+def test_excel_help_replies_with_valid_examples_without_queueing_work(tmp_path):
+    from src.bot.guild_excel import GuildExcelFlow, parse_edit_command, parse_merge_command
+
+    send_text, send_file, export = Mock(), Mock(), Mock()
+    flow = GuildExcelFlow(Mock(), send_text, send_file, worker=export, outbox=tmp_path / "outbox")
+    try:
+        reply = flow.handle("群", message(text="Excel帮助", message_type="text"))
+        assert reply is not None
+        lines = reply.splitlines()
+        assert any(parse_command(line) for line in lines)
+        assert any(parse_edit_command(line) for line in lines)
+        merges = [request for line in lines if (request := parse_merge_command(line)) is not None]
+        assert any(request.start_date is None for request in merges)
+        assert any(request.start_date is not None for request in merges)
+        send_text.assert_called_once_with("群", reply)
+        assert not flow.jobs
+        export.assert_not_called()
+        send_file.assert_not_called()
+    finally:
+        flow.executor.shutdown()
+
+
 def test_command_is_exact_and_disallows_paths():
     req = parse_command("请读取小明的图片，工作表：11月21日，最终输出：战报")
     assert req.filename == "战报.xlsx"
@@ -98,6 +120,107 @@ def test_workbook_uses_scoped_images_and_skill_exporter(tmp_path, monkeypatch):
         assert list(workbook["今日"].values) == [("名称", "战力", "魔物得分"), ("队员", "2.00m", "3.00b")]
     finally:
         workbook.close()
+
+
+def test_screenshot_export_preserves_menu_write_during_recognition(tmp_path, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from io import BytesIO
+    from threading import Event
+
+    from openpyxl import load_workbook
+    from PIL import Image
+
+    from src.bot import guild_excel
+
+    if not (guild_excel._SKILL / "scripts/export.py").is_file():
+        pytest.skip("local guild-monster-excel skill is not installed")
+    started, resume = Event(), Event()
+    png = BytesIO()
+    Image.new("RGB", (1080, 2400)).save(png, format="PNG")
+    perception = Mock()
+    perception.recent_group_messages.return_value = [message()]
+    perception.client.read_bytes.return_value = png.getvalue()
+
+    def recognize(request, images, directory, skill):
+        started.set()
+        assert resume.wait(timeout=5)
+        records = directory / "recognition.json"
+        records.write_text(json.dumps({
+            "members": [{"name": "截图成员", "power": 2_000_000}],
+            "scores": [{"name": "截图成员", "score": 3_000_000_000}],
+        }), encoding="utf-8")
+        return records
+
+    monkeypatch.setattr(guild_excel, "_run_codex", recognize)
+    outbox = tmp_path / "outbox"
+    flow = guild_excel.GuildExcelFlow(perception, Mock(), Mock(), outbox=outbox)
+    cmd = message(text="请读取小明的图片，工作表:截图队，最终输出:12-11.xlsx",
+                  create_time=1100, local_id=2, message_type="text")
+    payload = {
+        "guildName": "菜单队",
+        "members": [{"userId": 1, "nickName": "菜单成员", "battlePower": 5_000_000}],
+    }
+    try:
+        flow.handle("群", cmd)
+        try:
+            assert started.wait(timeout=5)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                menu_job = pool.submit(guild_excel.write_guild_report_to_workbook,
+                                       payload, cmd.chatroom_id, filename="12-11.xlsx", outbox=outbox)
+                try:
+                    menu_snapshot, *_ = menu_job.result(timeout=2)
+                finally:
+                    resume.set()
+            screenshot_snapshot = flow.jobs[0][1].result(timeout=5)
+            for path, expected in (
+                (menu_snapshot, ["菜单队"]),
+                (screenshot_snapshot, ["菜单队", "截图队"]),
+                (next(flow.workbooks.glob("*/12-11.xlsx")), ["菜单队", "截图队"]),
+            ):
+                book = load_workbook(path, read_only=True)
+                try:
+                    assert book.sheetnames == expected
+                finally:
+                    book.close()
+        finally:
+            resume.set()
+    finally:
+        flow.executor.shutdown()
+
+
+def test_menu_write_waits_only_for_the_target_workbook(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import sha256
+    from threading import Event
+
+    from src.bot import guild_excel
+
+    outbox = tmp_path / "outbox"
+    room = "abc@chatroom"
+    group_key = sha256(room.encode()).hexdigest()
+    locked = tmp_path / "workbooks" / group_key / "12-11.xlsx"
+    started = Event()
+    payload = {
+        "guildName": "菜单队",
+        "members": [{"userId": 1, "nickName": "菜单成员", "battlePower": 5_000_000}],
+    }
+
+    def write_locked():
+        started.set()
+        return guild_excel.write_guild_report_to_workbook(payload, room, filename=locked.name, outbox=outbox)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with guild_excel._workbook_lock(locked):
+            waiting = pool.submit(write_locked)
+            assert started.wait(timeout=2)
+            other = pool.submit(guild_excel.write_guild_report_to_workbook,
+                                payload, room, filename="12-12.xlsx", outbox=outbox)
+            assert other.result(timeout=2)[0].is_file()
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=0.1)
+        assert waiting.result(timeout=2)[0].is_file()
+        assert locked.is_file()
 
 
 def test_workbook_rejects_thumbnail_images_before_calling_codex(tmp_path, monkeypatch):
@@ -728,5 +851,100 @@ def test_target_message_parts_combines_without_immediate_repeat(tmp_path):
             prev = msg
         # 旧配置仍向后兼容
         assert flow._delivery_policy("旧配置群")[2] == "仅单句文案"
+    finally:
+        flow.executor.shutdown()
+
+
+def test_merge_supports_arbitrary_guild_name_sheets_from_guild_report(tmp_path):
+    from datetime import datetime
+    from openpyxl import load_workbook
+    from src.bot import guild_excel
+    from src.bot.guild_excel import GuildExcelFlow, write_guild_report_to_workbook
+    from src.models.base import ActionResult
+
+    if not (guild_excel._SKILL / "scripts" / "merge.py").is_file():
+        pytest.skip("local guild-monster-excel merge script is not installed")
+
+    outbox = tmp_path / "outbox"
+    chatroom_id = "abc@chatroom"
+
+    # 第一天 12-01：星火骑士团 + 深渊远征队
+    write_guild_report_to_workbook(
+        {
+            "guildName": "星火骑士团",
+            "members": [
+                {"userId": 1, "nickName": "星火弓手", "battlePower": 27000000},
+                {"userId": 2, "nickName": "夜风", "battlePower": 18000000},
+            ],
+            "bossScores": [
+                {"userId": 1, "nickName": "星火弓手", "score": 1500000000000},
+                {"userId": 2, "nickName": "夜风", "score": 500000000000},
+            ],
+        },
+        chatroom_id,
+        outbox=outbox,
+        now=datetime(2026, 12, 1, 22, 0),
+    )
+    write_guild_report_to_workbook(
+        {
+            "guildName": "深渊远征队",
+            "members": [{"userId": 3, "nickName": "暗影游侠", "battlePower": 35000000}],
+            "bossScores": [{"userId": 3, "nickName": "暗影游侠", "score": 2000000000000}],
+        },
+        chatroom_id,
+        outbox=outbox,
+        now=datetime(2026, 12, 1, 22, 5),
+    )
+
+    # 第二天 12-02：星火骑士团（夜风未出战，新增新人）
+    write_guild_report_to_workbook(
+        {
+            "guildName": "星火骑士团",
+            "members": [
+                {"userId": 1, "nickName": "星火弓手", "battlePower": 28000000},
+                {"userId": 4, "nickName": "新成员", "battlePower": 12000000},
+            ],
+            "bossScores": [
+                {"userId": 1, "nickName": "星火弓手", "score": 2000000000000},
+                {"userId": 4, "nickName": "新成员", "score": 300000000000},
+            ],
+        },
+        chatroom_id,
+        outbox=outbox,
+        now=datetime(2026, 12, 2, 22, 0),
+    )
+
+    send_text = Mock()
+    send_file = Mock(return_value=ActionResult(success=True))
+    flow = GuildExcelFlow(Mock(), send_text, send_file, outbox=outbox)
+    try:
+        cmd = message(text="请汇总12-01-12-02的工会魔物情报", message_type="text", chat_name="人格测试")
+        assert flow.handle("人格测试", cmd) == "收到，正在汇总本群的公会 Excel。"
+        flow.jobs[-1][1].result(timeout=10)
+        flow.poll("人格测试")
+
+        send_file.assert_called_once()
+        _, sent_path = send_file.call_args.args
+        assert sent_path.name == "公会魔物情报汇总_12-01_12-02.xlsx"
+
+        wb = load_workbook(sent_path, read_only=True)
+        try:
+            assert wb.sheetnames == ["星火骑士团", "深渊远征队", "人员变动"]
+            assert list(wb["星火骑士团"].values) == [
+                ("名称", "战力", "魔物得分(12-01)", "魔物得分(12-02)", "魔物总得分"),
+                ("星火弓手", "28.00m", "1.50t", "2.00t", "3.50t"),
+                ("夜风", "18.00m", "500.00b", None, "500.00b"),
+                ("新成员", "12.00m", None, "300.00b", "300.00b"),
+            ]
+            assert list(wb["深渊远征队"].values) == [
+                ("名称", "战力", "魔物得分(12-01)", "魔物得分(12-02)", "魔物总得分"),
+                ("暗影游侠", "35.00m", "2.00t", None, "2.00t"),
+            ]
+        finally:
+            wb.close()
+
+        summary_reply = send_text.call_args_list[-1].args[1]
+        assert "星火骑士团 3人" in summary_reply
+        assert "深渊远征队 1人" in summary_reply
     finally:
         flow.executor.shutdown()

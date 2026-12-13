@@ -64,8 +64,9 @@ bot.pid
 *.env
 !.env.example
 
-# 运行时数据目录
-data/
+# 运行时数据目录（仅保留菜单配置示例模板）
+data/*
+!data/menu_config.json.example
 
 # IDE
 .claude/

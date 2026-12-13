@@ -8,6 +8,7 @@ import random
 import re
 import threading
 import time
+from dataclasses import dataclass, replace
 from datetime import datetime
 from difflib import SequenceMatcher
 from html import escape as xml_escape
@@ -72,14 +73,32 @@ def _apply_emoji_cooldown(replies: List[str], history: List[ChatMessage],
 AT_KEEP_RATE = 0.25
 _UNKNOWN_SENDERS = {"未知", "未知昵称", "[未知]", "群成员昵称"}
 _LEADING_AT_RE = re.compile(r"^@(\S+)\s+")
+_OTHER_MENTION_RE = re.compile(r"(?:^|[\s，,。！？!?.：:])@[^\s@]")
+_OTHER_VOCATIVE_RE = re.compile(r"^(?:副会长|会长|团长|队长|群主|管理员)\s*[,，:：、]")
+_THIRD_PARTY_PRAISE_RE = re.compile(
+    r"^(?:副会长|会长|团长|队长|群主|管理员)\s*这(?:个|波|把|次|手)(?:操作)?"
+    r"\s*(?:真|确实|有点|太|好|挺|真是)+(?:牛|稳|厉害|强|猛|离谱|帅|绝)"
+)
+_NEW_TOPIC_RE = re.compile(r"^(?:对了|另外|顺便问|换个话题|问个别的)")
+_EXPLICIT_CONTINUATION_RE = re.compile(r"^(?:说回刚才|接着刚才|还是刚才那张|就是刚才那张)")
+_CONTINUATION_OPENER_RE = re.compile(r"^(?:就是|确实|也是|可不是|没错|哈哈+|嘿嘿+|对[啊呀诶]|嗯+[，,。！!\s]|嗯+$)")
+
+
+def _leading_mention(reply: str, target: Optional[str] = None) -> Optional[re.Match[str]]:
+    if target:
+        match = re.match(rf"^@({re.escape(target)})\s+", reply)
+        if match:
+            return match
+    return _LEADING_AT_RE.match(reply)
 
 
 def _apply_at_policy(replies: List[str], keep_rate: Optional[float] = AT_KEEP_RATE,
-                     rand: Callable[[], float] = random.random) -> List[str]:
+                     rand: Callable[[], float] = random.random,
+                     targets: Optional[List[Optional[str]]] = None) -> List[str]:
     """占位昵称始终去掉 @；keep_rate=None 时保留所有可识别昵称。"""
     result = []
-    for reply in replies:
-        m = _LEADING_AT_RE.match(reply)
+    for index, reply in enumerate(replies):
+        m = _leading_mention(reply, targets[index] if targets else None)
         if m and reply[m.end():].strip():
             if m.group(1) in _UNKNOWN_SENDERS or (keep_rate is not None and rand() >= keep_rate):
                 reply = reply[m.end():]
@@ -87,11 +106,11 @@ def _apply_at_policy(replies: List[str], keep_rate: Optional[float] = AT_KEEP_RA
     return result
 
 
-def _normalize_address_punctuation(reply: str, sender: Optional[str]) -> str:
+def _normalize_address_punctuation(reply: str, sender: Optional[str], target: Optional[str] = None) -> str:
     """Fix a colon after an explicit vocative while preserving names inside sentences."""
     if not sender:
         return reply
-    mention = _LEADING_AT_RE.match(reply)
+    mention = _leading_mention(reply, target)
     offset = mention.end() if mention else 0
     body = re.sub(
         rf"^{re.escape(sender)}\s*[:：]\s*(?=\S)", lambda _: f"{sender}，", reply[offset:], count=1,
@@ -99,13 +118,14 @@ def _normalize_address_punctuation(reply: str, sender: Optional[str]) -> str:
     return reply[:offset] + body
 
 
-# 接话轮数：被 @ 或引用后随机给 2～4 轮（30 分钟有效）；主动插话对象单独缩为 1～3 轮 + 5 分钟短窗口；
-# 每接一次减 1（不刷新 TTL）；从上次回复算起中间他人消息超过 3 条即失效。
+# 接话轮数：被 @ 或引用后随机给 2～4 轮；主动插话对象单独缩为 1～3 轮。
+# 每接一次减 1（不刷新 TTL）。
 FOLLOWUP_ROUNDS = (2, 4)            # 被 @ / 引用：随机 2～4 轮
 CHIME_FOLLOWUP_ROUNDS = (1, 3)      # 主动插话：随机 1～3 轮
-FOLLOWUP_TTL_SECONDS = 600         # 被 @ / 引用：30 分钟有效（秒）
+FOLLOWUP_TTL_SECONDS = 600
 CHIME_FOLLOWUP_TTL_SECONDS = 300    # 主动插话：5 分钟有效（秒）
-FOLLOWUP_MAX_OTHER_MESSAGES = 5     # 从上次回复算起，中间他人消息超过 3 条即失效
+FOLLOWUP_MAX_OTHER_MESSAGES = 5
+_DIRECT_REPLY_ROUTES = {"at", "quote", "named", "followup"}
 
 
 def _same_person(a: str, b: str) -> bool:
@@ -118,12 +138,65 @@ def _same_person(a: str, b: str) -> bool:
     return len(a) == len(b) >= 3 and sum(x != y for x, y in zip(a, b)) <= 1
 
 
-def _reply_target(reply: str, unreplied: List[ChatMessage]) -> Optional[str]:
-    """回复的对象：开头 @ 的昵称；没有 @ 时，未读只来自一个人才算他。认不出返回 None。"""
-    m = _LEADING_AT_RE.match(reply)
-    senders = {u.sender for u in unreplied if u.sender_type == SenderType.OTHER}
-    target = m.group(1) if m else (next(iter(senders)) if len(senders) == 1 else None)
-    return None if not target or target in _UNKNOWN_SENDERS else target
+def _sender_key(message: ChatMessage) -> Tuple[str, str]:
+    if message.sender_wxid:
+        return ("wxid", message.sender_wxid)
+    return ("name", message.sender or "")
+
+
+def _same_sender_key(left: Tuple[str, str], right: Tuple[str, str]) -> bool:
+    if left[0] != right[0]:
+        return False
+    return left == right if left[0] == "wxid" else _same_person(left[1], right[1])
+
+
+def _named_messages(messages: List[ChatMessage]) -> List[ChatMessage]:
+    return [
+        m for m in messages
+        if m.sender_type == SenderType.OTHER and m.sender and m.sender not in _UNKNOWN_SENDERS
+    ]
+
+
+def _profile_name(message: ChatMessage) -> str:
+    return (message.sender or "").split(" @", 1)[0].strip()
+
+
+def _ambiguous_profile_names(chat_name: str, messages: List[ChatMessage]) -> set[str]:
+    identities: Dict[str, set[str]] = {}
+    for msg in messages:
+        if msg.sender_type == SenderType.OTHER and msg.chat_name == chat_name:
+            identities.setdefault(_profile_name(msg), set()).add(msg.sender_wxid or "")
+    return {name for name, wxids in identities.items() if len(wxids) > 1}
+
+
+def _mentioned_messages(reply: str, others: List[ChatMessage]) -> List[ChatMessage]:
+    body = reply[1:]
+    exact = [
+        m for m in others if body.startswith(m.sender)
+        and (len(body) == len(m.sender) or body[len(m.sender)].isspace())
+    ]
+    if exact:
+        longest = max(len(m.sender) for m in exact)
+        return [m for m in exact if len(m.sender) == longest]
+    match = _LEADING_AT_RE.match(reply)
+    return [m for m in others if match and _same_person(m.sender, match.group(1))]
+
+
+def _reply_target_messages(reply: str, unreplied: List[ChatMessage]) -> List[ChatMessage]:
+    others = _named_messages(unreplied)
+    text = reply.strip()
+    if text.startswith("@"):
+        candidates = _mentioned_messages(text, others)
+    elif len(others) == sum(m.sender_type == SenderType.OTHER for m in unreplied):
+        candidates = others
+    else:
+        return []
+    if not candidates:
+        return []
+    key = _sender_key(candidates[0])
+    if not all(_same_sender_key(key, _sender_key(m)) for m in candidates):
+        return []
+    return [m for m in others if _same_sender_key(key, _sender_key(m))]
 
 
 def _quotes_self(msg: ChatMessage, history: List[ChatMessage]) -> bool:
@@ -153,6 +226,67 @@ def _quotes_self(msg: ChatMessage, history: List[ChatMessage]) -> bool:
     return False
 
 
+def _explicit_reply_route(msg: ChatMessage, history: List[ChatMessage]) -> Optional[str]:
+    if msg.is_at_me or is_at_bot(msg.text):
+        return "at"
+    return "quote" if _quotes_self(msg, history) else None
+
+
+def _explicit_reply_request(msg: ChatMessage, history: List[ChatMessage]) -> bool:
+    return _explicit_reply_route(msg, history) is not None
+
+
+def _is_other_directed(msg: ChatMessage, history: List[ChatMessage]) -> bool:
+    text = (msg.text or "").strip()
+    if _explicit_reply_request(msg, history):
+        return False
+    return bool(
+        (msg.quoted_text or "").strip()
+        or _OTHER_MENTION_RE.search(text)
+        or _OTHER_VOCATIVE_RE.match(text)
+        or _THIRD_PARTY_PRAISE_RE.match(text)
+    )
+
+
+def _topic_text(text: str) -> str:
+    return re.sub(r"[\W_]+", "", _LEADING_AT_RE.sub("", text)).casefold()
+
+
+@dataclass(frozen=True)
+class _FollowupReply:
+    text: str
+    sent_at: float
+    seen_through: ChatMessage
+
+
+@dataclass(frozen=True)
+class _FollowupAnchor:
+    source: ChatMessage
+    source_text: str
+    replies: Tuple[_FollowupReply, ...]
+
+    @property
+    def prompt_reply(self) -> str:
+        return "\n".join(reply.text[:360] for reply in self.replies)
+
+
+@dataclass(frozen=True)
+class _FollowupWindow:
+    nickname: str
+    remaining: int
+    opened_at: float
+    ttl: float
+    keyword_allowed: bool
+    anchors: Tuple[_FollowupAnchor, ...]
+
+
+@dataclass(frozen=True)
+class _GroupReply:
+    text: str
+    target: ChatMessage
+    chime_in: bool = False
+
+
 class FollowupTracker:
     def __init__(self, rounds: Tuple[int, int] = FOLLOWUP_ROUNDS, ttl: float = FOLLOWUP_TTL_SECONDS,
                  randint: Callable[[int, int], int] = random.randint, now: Callable[[], float] = time.time,
@@ -163,86 +297,169 @@ class FollowupTracker:
         self.chime_rounds = chime_rounds
         self.chime_ttl = chime_ttl
         self.max_other_messages = max_other_messages
-        self.keyword_targets: Dict[str, set] = {}  # 仅明确 @Bot/引用 Bot 建立的检索资格
-        self.threads: Dict[str, Dict[str, list]] = {}  # chat -> sender -> [remaining, opened_at, ttl]
+        self.threads: Dict[str, Dict[Tuple[str, str], _FollowupWindow]] = {}
 
-    def _find(self, chat: str, sender: str) -> Optional[str]:
-        return next((k for k in self.threads.get(chat, {}) if _same_person(k, sender)), None)
+    @staticmethod
+    def _find(windows, sender):
+        if sender in windows:
+            return sender
+        matches = [key for key in windows if _same_sender_key(key, sender)]
+        return matches[0] if len(matches) == 1 else None
 
-    def _other_messages_since_last_self(self, sender: str, history: Optional[List[ChatMessage]]) -> int:
-        if not history:
-            return 0
-        last_self_idx = -1
-        for i in range(len(history) - 1, -1, -1):
-            if history[i].sender_type == SenderType.SELF:
-                last_self_idx = i
-                break
-        if last_self_idx < 0:
-            return 0
-        return sum(
-            1 for m in history[last_self_idx + 1:]
-            if m.sender_type == SenderType.OTHER and not _same_person(m.sender, sender)
-        )
+    def _active_windows(
+        self, chat: str, history: Optional[List[ChatMessage]] = None,
+    ) -> Dict[Tuple[str, str], _FollowupWindow]:
+        now = self.now()
+        windows = self.threads.get(chat, {})
+        hist = history or []
+        last_self = next((i for i in range(len(hist) - 1, -1, -1)
+                          if hist[i].sender_type == SenderType.SELF), None)
+        recent = hist[last_self + 1:] if last_self is not None else []
+        return {
+            key: window for key, window in windows.items()
+            if window.remaining > 0 and now - window.opened_at <= window.ttl
+            and sum(m.sender_type == SenderType.OTHER and not _same_sender_key(key, _sender_key(m))
+                    for m in recent) <= self.max_other_messages
+        }
 
     def candidates(self, chat: str, history: Optional[List[ChatMessage]] = None) -> List[Tuple[str, int]]:
-        now = self.now()
-        result: List[Tuple[str, int]] = []
-        for s, entry in self.threads.get(chat, {}).items():
-            r = entry[0]
-            opened_at = entry[1]
-            entry_ttl = entry[2] if len(entry) >= 3 else self.ttl
-            if r <= 0 or now - opened_at > entry_ttl:
-                continue
-            if history and self._other_messages_since_last_self(s, history) > self.max_other_messages:
-                continue
-            result.append((s, r))
-        return result
+        return [(w.nickname, w.remaining) for w in self._active_windows(chat, history).values()]
 
     def keyword_candidates(self, chat: str, history: Optional[List[ChatMessage]] = None) -> List[Tuple[str, int]]:
-        eligible = self.keyword_targets.get(chat, set())
-        return [(sender, rounds) for sender, rounds in self.candidates(chat, history=history) if sender in eligible]
+        return [(w.nickname, w.remaining) for w in self._active_windows(chat, history).values() if w.keyword_allowed]
+
+    def allows_keyword(self, chat: str, message: ChatMessage, history: List[ChatMessage]) -> bool:
+        active = self._active_windows(chat, history)
+        window = active.get(self._find(active, _sender_key(message)))
+        if not window or not window.keyword_allowed:
+            return False
+        positions = {id(item): i for i, item in enumerate(history)}
+        return self._visible_anchor(window, message, history, positions) is not None
+
+    @staticmethod
+    def _visible_anchor(
+        window: _FollowupWindow, msg: ChatMessage, history: List[ChatMessage], positions: Dict[int, int],
+    ) -> Optional[_FollowupAnchor]:
+        position = positions.get(id(msg), len(history))
+        visible_anchors = []
+        for anchor in window.anchors:
+            visible = []
+            for reply in anchor.replies:
+                if position <= positions.get(id(reply.seen_through), -1):
+                    break
+                if msg.create_time:
+                    second = int(reply.sent_at)
+                    if msg.create_time < second:
+                        break
+                    # TraceMemo 只有秒级时间，同秒时按已观测到的发送顺序判断。
+                    if msg.create_time == second and not any(
+                        item.sender_type == SenderType.SELF and item.create_time == second and item.text == reply.text
+                        for item in history[:position]
+                    ):
+                        break
+                visible.append(reply)
+            if visible and visible[-1].sent_at >= window.opened_at:
+                visible_anchors.append(replace(anchor, replies=tuple(visible)))
+        return max(reversed(visible_anchors), key=lambda anchor: anchor.replies[-1].sent_at, default=None)
+
+    def message_candidates(
+        self, chat: str, messages: List[ChatMessage], history: List[ChatMessage],
+    ) -> Dict[int, _FollowupAnchor]:
+        if not messages:
+            return {}
+        candidates = self._active_windows(chat, history)
+        if not candidates:
+            return {}
+        last_self = next((i for i in range(len(history) - 1, -1, -1)
+                          if history[i].sender_type == SenderType.SELF), None)
+        recent = history[last_self + 1:] if last_self is not None else history[-len(messages) - 2:]
+        new_images = {
+            _sender_key(m) for m in [*recent, *messages]
+            if m.sender_type == SenderType.OTHER and m.message_type == "image"
+        }
+        positions = {id(msg): i for i, msg in enumerate(history)}
+        result = {}
+        bot_name = os.environ.get("BOT_NAME")
+        for msg in messages:
+            text = (msg.text or "").strip()
+            mention = _leading_mention(text, bot_name)
+            if mention:
+                text = text[mention.end():]
+            if msg.message_type not in ("text", "") or not text or _NEW_TOPIC_RE.match(text):
+                continue
+            if _is_other_directed(msg, history):
+                continue
+            entry = candidates.get(self._find(candidates, _sender_key(msg)))
+            if entry is None:
+                continue
+            anchor = self._visible_anchor(entry, msg, history, positions)
+            if anchor is None:
+                continue
+            if _EXPLICIT_CONTINUATION_RE.match(text):
+                result[id(msg)] = anchor
+                continue
+            if any(_same_sender_key(_sender_key(msg), author) for author in new_images):
+                continue
+            source_text = anchor.source_text if anchor.source.message_type in ("text", "") else ""
+            anchor_topic = _topic_text(source_text) + " " + _topic_text(" ".join(reply.text for reply in anchor.replies))
+            topic = _topic_text(text)
+            if _CONTINUATION_OPENER_RE.match(text) or (
+                SequenceMatcher(None, topic, anchor_topic).find_longest_match().size >= 3
+            ) or (len(topic) >= 4 and topic[:2] in anchor_topic and topic[:2] not in {"这个", "那个", "今天", "可以"}):
+                result[id(msg)] = anchor
+        return result
 
     def record(self, chat: str, unreplied: List[ChatMessage], replies: List[str], fresh_targets=(),
-               history: Optional[List[ChatMessage]] = None) -> None:
-        """fresh_targets：放行的主动插话对象，给独立短窗口和较少轮数；消费轮数时不刷新 TTL。"""
+               history: Optional[List[ChatMessage]] = None, *, sent_at: Optional[float] = None) -> None:
+        """Record already delivered replies, including replies from the fixed keyword flow."""
         for reply in replies:
-            target = _reply_target(reply, unreplied)
-            if not target:
-                continue
-            msgs = [u for u in unreplied if _same_person(u.sender, target)]
-            if not msgs:
-                continue
-            chat_threads = self.threads.setdefault(chat, {})
-            key = self._find(chat, target)
-            fresh = any(_same_person(target, f) for f in fresh_targets)
-            triggered = any(mentions_bot(u.text) or _quotes_self(u, history or []) for u in msgs)
-            if fresh or triggered:
-                eligible = self.keyword_targets.setdefault(chat, set())
-                # 主动插话不能建立关键词检索资格；资格只来自明确 @ 或引用我。
-                direct = any(is_at_bot(u.text) or _quotes_self(u, history or []) for u in msgs)
-                inherited = any(s == key for s, _ in self.keyword_candidates(chat, history=history))
-                if key:
-                    eligible.discard(key)
-                if direct or (inherited and not fresh):
-                    eligible.add(target)
-                else:
-                    eligible.discard(target)
-                if key:
-                    del chat_threads[key]
-                rounds = self.rounds if triggered else self.chime_rounds
-                entry_ttl = self.ttl if triggered else self.chime_ttl
-                assigned = self.randint(*rounds)
-                if assigned > 0:
-                    chat_threads[target] = [assigned, self.now(), entry_ttl]
-            elif key and chat_threads[key][0] > 0:
-                entry = chat_threads[key]
-                entry_ttl = entry[2] if len(entry) >= 3 else self.ttl
-                remaining = entry[0] - 1
-                if remaining > 0:
-                    chat_threads[key] = [remaining, entry[1], entry_ttl]
-                else:
-                    del chat_threads[key]
-                    self.keyword_targets.get(chat, set()).discard(key)
+            msgs = _reply_target_messages(reply, unreplied)
+            if msgs:
+                fresh = any(_same_person(msgs[-1].sender, name) for name in fresh_targets)
+                self.record_delivered(chat, msgs, reply, fresh, history or [], sent_at=sent_at)
+
+    def record_delivered(
+        self, chat: str, msgs: List[ChatMessage], reply: str, fresh: bool, history: List[ChatMessage],
+        *, sent_at: Optional[float] = None,
+    ) -> None:
+        sender = msgs[-1]
+        identity = _sender_key(sender)
+        windows = self.threads.setdefault(chat, {})
+        key = self._find(windows, identity)
+        current = windows.get(key)
+        anchors = current.anchors if current else ()
+        source_text = (sender.image_description if sender.message_type == "image" else "") or sender.text
+        seen_through = history[-1] if history else sender
+        if sent_at is not None and seen_through.create_time and seen_through.create_time >= int(sent_at):
+            seen_through = next(
+                (m for m in reversed(history) if m.create_time and m.create_time < int(sent_at)), sender,
+            )
+        sent = _FollowupReply(reply, sent_at if sent_at is not None else self.now(), seen_through)
+        for previous in anchors:
+            if previous.source is sender and previous.source_text == source_text:
+                merged = replace(previous, replies=(*previous.replies, sent))
+                windows[key] = replace(current, anchors=(
+                    *(anchor for anchor in anchors if anchor is not previous), merged,
+                ))
+                return
+
+        active = self._active_windows(chat, history).get(key)
+        direct = any(m.is_at_me or is_at_bot(m.text) or _quotes_self(m, history) for m in msgs)
+        triggered = direct or any(mentions_bot(m.text) and not _is_other_directed(m, history) for m in msgs)
+        anchor = _FollowupAnchor(sender, source_text, (sent,))
+        anchors = (*anchors[-2:], anchor)  # 一批最多三条回复，保留交错发送时仍可能补发的来源。
+        if fresh or triggered:
+            if key is not None:
+                del windows[key]
+            assigned = self.randint(*(self.rounds if triggered else self.chime_rounds))
+            if assigned > 0:
+                windows[identity] = _FollowupWindow(
+                    sender.sender, assigned, sent.sent_at, self.ttl if triggered else self.chime_ttl,
+                    direct or bool(active and active.keyword_allowed and not fresh),
+                    anchors,
+                )
+        elif active is not None:
+            windows[key] = replace(active, remaining=active.remaining - 1, anchors=anchors)
 
 
 # 开头「哈哈」「嘿嘿」冷却：最近 N 条自己发的消息里有以它开头的，本次回复去掉开头的笑声
@@ -352,7 +569,10 @@ class ReplyGenerator:
         self.last_go_online: bool = False  # 本次回复是否答应朧月上线（触发静默）
         self.last_chime_in: bool = False  # 本次回复 LLM 是否标了主动插话
         self.last_chime_in_dropped: bool = False  # 本次是否有主动插话因冷却被丢弃（bot 记录原因用）
-        self.last_reply_targets: List[Optional[str]] = []  # 剥除 @ 前每条回复对应的目标昵称（供关系引擎精准归属）
+        self._pending_group_replies: Dict[int, Tuple[str, _GroupReply, List[ChatMessage]]] = {}
+        self.last_reply_targets: List[Optional[str]] = []
+        self.last_reply_source_messages: List[ChatMessage] = []
+        self.last_unanswered_requests: List[ChatMessage] = []
         self.enable_chime_in = os.getenv("ENABLE_CHIME_IN", "1").strip().lower() in ("1", "true", "yes", "on")
         self.enable_direct_group_reply = os.getenv("ENABLE_DIRECT_GROUP_REPLY", "1").strip().lower() in ("1", "true", "yes", "on")
         self.chime_in_cooldown = _env_int("CHIME_IN_COOLDOWN_MINUTES", 60, 0, 1440) * 60  # 每个群主动插话的冷却（秒）
@@ -1075,6 +1295,9 @@ class ReplyGenerator:
         self.last_chime_in = False
         self.last_chime_in_dropped = False
         self.last_reply_targets = []
+        self.last_reply_source_messages = []
+        self.last_unanswered_requests = []
+        self._pending_group_replies.clear()
         if not unreplied:
             self._submit_to_judge(tick_id, [], unreplied, all_messages, is_group)
             return []
@@ -1107,36 +1330,54 @@ class ReplyGenerator:
 
         chat_name = unreplied[-1].chat_name if unreplied else ""
 
-        # 模型辅助路由：提前到 system prompt 之前，让 prompt 也能感知已加载 skill
         last_msg = unreplied[-1]
         route_text = last_msg.text or last_msg.image_description or ""
-        # 取最近消息作为路由上下文（含历史消息 + 同批次其它未读），帮助路由理解对话语境
-        n_unreplied = len(unreplied)
-        prior = list(all_messages[:-n_unreplied]) + list(unreplied[:-1])
+        targets = {1: last_msg}
+        indexed_messages = None
+        single_followup = None
+        if is_group:
+            routes, followups = self._group_reply_routes(chat_name, unreplied, all_messages)
+            targets = {
+                index: msg for index, msg in enumerate(unreplied, 1)
+                if msg.sender_type == SenderType.OTHER and routes[id(msg)] != "other"
+            }
+            if len(unreplied) > 1:
+                indexed_messages = {
+                    index: self._message_element(
+                        msg, index, False, reply_route=routes[id(msg)],
+                        followup=followups.get(id(msg)),
+                    )
+                    for index, msg in targets.items()
+                }
+            else:
+                single_followup = followups.get(id(last_msg))
+        unread_ids = {id(msg) for msg in unreplied}
+        prior = [m for m in all_messages if id(m) not in unread_ids]
+        if not is_group:
+            prior.extend(unreplied[:-1])
         context_msgs = [(m.sender, m.text) for m in prior if m.text][-3:]
-
-        eligible_address = ""
-        if (
-            is_group and self.memory_engine is not None
-            and last_msg.sender_type == SenderType.OTHER and last_msg.sender
-            and last_msg.sender not in _UNKNOWN_SENDERS
-            and {message.sender for message in unreplied if message.sender_type == SenderType.OTHER} == {last_msg.sender}
-        ):
-            recorded_name = self.memory_engine.get_user_address(last_msg.sender, chat_name)
-            recent_self = [message for message in all_messages if message.sender_type == SenderType.SELF][-3:]
-            if isinstance(recorded_name, str) and recorded_name and all(
-                recorded_name not in (message.text or "") for message in recent_self
-            ):
-                eligible_address = recorded_name
+        if single_followup is not None:
+            context_msgs = [
+                (single_followup.source.sender, single_followup.source_text),
+                ("自己", single_followup.prompt_reply),
+            ]
+        eligible_addresses = (
+            self._group_reply_addresses(chat_name, targets, [*all_messages, *unreplied]) if is_group else {}
+        )
 
         deadline = time.time() + 20.0
         t_route_start = time.time()
-        matched_skills, warm_address = self._route_skills(
+        routing = self._route_skills(
             route_text,
             context_messages=context_msgs,
             is_group=is_group,
             deadline=deadline,
-        ) if self.enable_skills or eligible_address else ([], False)
+            indexed_messages=indexed_messages,
+        ) if targets and (self.enable_skills or eligible_addresses) else {}
+        warm_reply_names = {
+            id(targets[index]): name for index, name in eligible_addresses.items()
+            if routing.get(index, (None, False))[1]
+        }
         _logger.info(f"[Perf][Generate] skill routing={(time.time()-t_route_start)*1000:.0f}ms")
 
         # FORCE_SKILL 环境变量：跳过路由，强制注入指定 skill（用于隔离测试 skill 内容）
@@ -1145,14 +1386,20 @@ class ReplyGenerator:
             manifest_names = {s["name"] for s in self._load_skill_manifest()}
             if force_skill not in manifest_names:
                 _logger.warning("[SkillRouter] FORCE_SKILL=%s 不在可用 skill 列表中，忽略", force_skill)
+                force_skill = ""
             else:
-                matched_skills = [force_skill]
                 _logger.warning("[SkillRouter] FORCE_SKILL=%s，跳过路由（注意：这是调试覆写，勿留生产环境）", force_skill)
 
-        self.last_loaded_skills = matched_skills
+        skill_targets: Dict[str, List[int]] = {}
+        if self.enable_skills or force_skill:
+            fallback = "group_banter" if is_group else "casual_chat"
+            for index in targets:
+                skill = force_skill or routing.get(index, (None, False))[0] or fallback
+                skill_targets.setdefault(skill, []).append(index)
+        self.last_loaded_skills = list(skill_targets)
 
         # 模型选择：固定使用主 LLM（带 tools），让 LLM 自己决定是否需要工具。
-        _logger.info(f"[ModelSelect] matched_skills={matched_skills} → active_llm=deepseek（tools 可用）")
+        _logger.info(f"[ModelSelect] matched_skills={self.last_loaded_skills} → active_llm=deepseek（tools 可用）")
         self.last_active_llm = "deepseek"
 
         system_prompt = self._system_prompt(
@@ -1172,35 +1419,28 @@ class ReplyGenerator:
                 system_prompt += "\n\n" + rendered_sticker
 
         tools_context = self._build_tools_context(chat_name)
-        warm_reply_name = eligible_address if warm_address else ""
-
         user_prompt = self._build_user_prompt(
             unreplied, all_messages, is_group,
             enable_time_awareness=enable_time_awareness,
             enable_unread_dedup=enable_unread_dedup,
             enable_timestamps=enable_timestamps,
             tools_context=tools_context,
-            warm_reply_name=warm_reply_name,
+            warm_reply_names=warm_reply_names,
         )
 
-        # Skill 兜底：明确场景未命中时，群聊默认 group_banter，私聊默认 casual_chat
-        if not matched_skills and self.enable_skills:
-            matched_skills = ["group_banter"] if is_group else ["casual_chat"]
-            _logger.info(f"[SkillRouter] 未命中明确 skill，兜底: {matched_skills}")
-
-        # Skill 注入：主模型只接收路由选中的 skill 全文。
         skill_parts = []
-        if matched_skills:
-            for skill_name in matched_skills:
-                content = self._load_skill_content(skill_name)
-                if content:
-                    skill_parts.append(
-                        f'<active_skill name="{xml_escape(skill_name, quote=True)}">\n'
-                        f"{content}\n"
-                        "</active_skill>"
-                    )
-            if skill_parts:
-                user_prompt = self._append_request_sections(user_prompt, skill_parts)
+        for skill_name, numbers in skill_targets.items():
+            content = self._load_skill_content(skill_name)
+            if content:
+                indices = ",".join(map(str, numbers))
+                scope = f' for_unread="{indices}"' if is_group else ""
+                skill_parts.append(
+                    f'<active_skill name="{xml_escape(skill_name, quote=True)}"{scope}>\n'
+                    f"{content}\n"
+                    "</active_skill>"
+                )
+        if skill_parts:
+            user_prompt = self._append_request_sections(user_prompt, skill_parts)
         self.last_skill_injected_content = "\n\n".join(skill_parts) if skill_parts else ""
 
         self.persona_few_shot_ready = (
@@ -1262,18 +1502,14 @@ class ReplyGenerator:
         # SkillRouter + ReAct + Self-Refine 共用 20s 总预算
         t_react_start = time.time()
         replies, final_messages = self._react_generate(messages, tools, deadline, chat_name)
+        had_reply_candidates = bool(replies)
+        reply_to = self._parse_reply_references(self.last_raw_response, len(replies)) if is_group else []
         _logger.info(f"[Perf][Generate] react_generate={(time.time()-t_react_start)*1000:.0f}ms replies={len(replies)}")
 
         # 主动插话按需识图：确认模型要插话且未在冷却中后，才对插话目标补做图片解析并二次投喂
         if is_group and replies and callable(chime_in_image_enricher):
-            chime_pairs = self._chime_in_target_pairs(chat_name, unreplied, replies, all_messages)
-            chime_targets: List[ChatMessage] = []
-            seen_ct_ids: set[int] = set()
-            for _, msgs in chime_pairs:
-                for m in msgs:
-                    if id(m) not in seen_ct_ids:
-                        seen_ct_ids.add(id(m))
-                        chime_targets.append(m)
+            chime_pairs = self._chime_in_target_pairs(chat_name, unreplied, replies, reply_to, all_messages)
+            chime_targets = list({id(msg): msg for _, msg in chime_pairs}.values())
             if chime_targets:
                 from src.perception.image_describer import select_target_images
                 unresolved_before = select_target_images(unreplied, all_messages, chime_targets)
@@ -1299,7 +1535,7 @@ class ReplyGenerator:
                         enable_unread_dedup=enable_unread_dedup,
                         enable_timestamps=enable_timestamps,
                         tools_context=tools_context,
-                        warm_reply_name=warm_reply_name,
+                        warm_reply_names=warm_reply_names,
                     )
                     if skill_parts:
                         user_prompt = self._append_request_sections(user_prompt, skill_parts)
@@ -1318,6 +1554,8 @@ class ReplyGenerator:
                     deadline = max(deadline, time.time() + 15.0)
                     t_react2_start = time.time()
                     replies, final_messages = self._react_generate(messages, tools, deadline, chat_name)
+                    had_reply_candidates = bool(replies)
+                    reply_to = self._parse_reply_references(self.last_raw_response, len(replies))
                     _logger.info(
                         "[Perf][Generate] chime_in_image_regen=%.0fms replies=%d",
                         (time.time() - t_react2_start) * 1000, len(replies),
@@ -1328,17 +1566,16 @@ class ReplyGenerator:
                         chat_name, len(unresolved_before),
                     )
                     drop_indices: set[int] = set()
-                    for idx, msgs in chime_pairs:
-                        if self._is_unresolved_image_with_short_text(msgs, unreplied, all_messages):
+                    for idx, msg in chime_pairs:
+                        if self._is_unresolved_image_with_short_text([msg], unreplied, all_messages):
                             drop_indices.add(idx)
                     if drop_indices:
                         dropped_blind = [r for i, r in enumerate(replies) if i in drop_indices]
                         replies = [r for i, r in enumerate(replies) if i not in drop_indices]
+                        reply_to = [ref for i, ref in enumerate(reply_to) if i not in drop_indices]
+                        self._clear_batch_annotations()
                         self.last_chime_in_dropped = True
                         if not replies:
-                            self.last_voice_meta = None
-                            self.last_sticker_meta = None
-                            self.last_go_online = False
                             self.last_chime_in = False
                         _logger.warning(
                             "[ChimeInImage] chat=%s 目标仅有未解析图片与极短文字且识图失败，丢弃主动插话: %s",
@@ -1367,10 +1604,20 @@ class ReplyGenerator:
                     valid_empty_iterate = (
                         isinstance(parsed_iterate, dict) and parsed_iterate.get("replies") == []
                     )
-                    if new_replies:
+                    revised_refs = self._parse_reply_references(iterate_raw, len(new_replies)) if is_group else []
+                    if new_replies and (
+                        not is_group or self._revision_keeps_sources(
+                            chat_name, unreplied, all_messages, list(zip(replies, reply_to)),
+                            list(zip(new_replies, revised_refs)),
+                        )
+                    ):
                         current_replies = new_replies
                         current_messages = new_messages
                         revised_ok = True
+                        if is_group:
+                            reply_to = revised_refs
+                            if len(new_replies) < len(replies):
+                                self._clear_batch_annotations()
                         if self.voice_prompt:
                             from src.reply.voice_policy import parse_voice_meta
                             self.last_voice_meta = parse_voice_meta((parsed_iterate or {}).get("voice"))
@@ -1379,6 +1626,7 @@ class ReplyGenerator:
                             self.last_sticker_meta = parse_sticker_meta(parsed_iterate.get("sticker"))
                     elif valid_empty_iterate:
                         current_replies = []
+                        had_reply_candidates = False
                         current_messages = new_messages
                         revised_ok = True
                         self.last_voice_meta = None
@@ -1387,7 +1635,7 @@ class ReplyGenerator:
                         self.last_chime_in = False
                         _logger.info("[SelfRefine] Iterate 决策不回复（空 replies）")
                     else:
-                        _logger.warning("[SelfRefine] Iterate 未生成有效回复，保留原回复")
+                        _logger.warning("[SelfRefine] Iterate 未生成有效回复或更换了原消息，保留草稿")
                     self.last_iterate_count = 1
                 else:
                     self.last_iterate_skipped_no_budget = True
@@ -1408,24 +1656,32 @@ class ReplyGenerator:
         # 更新最终观测字段
         replies = _apply_laugh_cooldown(replies, all_messages)
         replies = _apply_emoji_cooldown(replies, all_messages)
-        fresh_targets: set = set()
-        if is_group and replies:
-            replies, fresh_targets = self._apply_chime_in_limit(chat_name, unreplied, replies, all_messages)
         if is_group:
-            self.followup.record(chat_name, unreplied, replies, fresh_targets=fresh_targets, history=all_messages)
-        # 在剥除 @ 前记录每条回复的目标昵称（支持含空格昵称），供发送后关系引擎精准归属
-        from src.reply.relationship_store import RelationshipEngine
-        self.last_reply_targets = [
-            (m.sender if (m := RelationshipEngine._reply_target_msg(r, unreplied)) is not None else _reply_target(r, unreplied))
-            for r in replies
-        ]
-        if warm_reply_name:
+            planned = self._apply_chime_in_limit(chat_name, unreplied, replies, reply_to, all_messages)
+            if len(planned) < len(replies):
+                self._clear_batch_annotations()
+            if had_reply_candidates and self.is_direct_group_reply_enabled(chat_name):
+                kept_sources = {id(item.target) for item in planned}
+                self.last_unanswered_requests = [
+                    msg for msg in unreplied
+                    if id(msg) not in kept_sources and _explicit_reply_request(msg, all_messages)
+                ]
+            self._pending_group_replies = {
+                i: (chat_name, item, all_messages) for i, item in enumerate(planned)
+            }
+            replies = [item.text for item in planned]
+            self.last_reply_source_messages = [item.target for item in planned]
+            self.last_reply_targets = [item.target.sender for item in planned]
+        else:
+            targets = [_reply_target_messages(reply, unreplied) for reply in replies]
+            self.last_reply_targets = [msgs[-1].sender if msgs else None for msgs in targets]
+        if warm_reply_names:
             replies = [
-                _normalize_address_punctuation(reply, warm_reply_name) if target == last_msg.sender else reply
-                for reply, target in zip(replies, self.last_reply_targets)
+                _normalize_address_punctuation(reply, warm_reply_names.get(id(target)), target.sender)
+                for reply, target in zip(replies, self.last_reply_source_messages)
             ]
         # 未知昵称不依赖聊天类型清理，避免类型误判时发出 @未知。
-        replies = _apply_at_policy(replies, keep_rate=AT_KEEP_RATE if is_group else None)
+        replies = _apply_at_policy(replies, keep_rate=AT_KEEP_RATE if is_group else None, targets=self.last_reply_targets)
         self.last_llm_messages = [dict(m) for m in final_messages]
         # last_raw_response 保留原始 generation 的 raw_response，self-refine 的原文单独存
         # 在 last_feedback_raw / last_iterate_raw 中
@@ -1504,18 +1760,6 @@ class ReplyGenerator:
         ]
 
     @staticmethod
-    def _is_at_other_only(msgs: List[ChatMessage]) -> bool:
-        """判断目标消息是否全都是定向 @别人（非 @我）的对话，避免主动插话替别人接话。"""
-        text_msgs = [m for m in msgs if (m.text or "").strip()]
-        if not text_msgs:
-            return False
-        at_pattern = re.compile(r"(?:^|[\s，,。！？!?.：:])@[^\s@]")
-        return all(
-            bool(at_pattern.search(m.text or "")) and not m.is_at_me and not is_at_bot(m.text)
-            for m in text_msgs
-        )
-
-    @staticmethod
     def _is_unresolved_image_with_short_text(
         target_msgs: List[ChatMessage],
         unreplied: List[ChatMessage],
@@ -1536,77 +1780,117 @@ class ReplyGenerator:
                 non_img_text.append(cleaned)
         return len("".join(non_img_text)) <= max_text_chars
 
+    def record_reply_sent(self, index: int, text: str, *, sent_at: Optional[float] = None) -> None:
+        """Advance group conversation state once, after the sender confirms this reply."""
+        pending = self._pending_group_replies.pop(index, None)
+        if pending is None:
+            return
+        chat, reply, history = pending
+        self.record_group_reply_delivery(chat, reply.target, text, reply.chime_in, history, sent_at=sent_at)
+
+    def pending_reply_is_chime_in(self, index: int) -> bool:
+        pending = self._pending_group_replies.get(index)
+        return pending is not None and pending[1].chime_in
+
+    def record_group_reply_delivery(
+        self, chat: str, source: ChatMessage, text: str, chime_in: bool, history: List[ChatMessage],
+        *, sent_at: Optional[float] = None,
+    ) -> None:
+        if chime_in:
+            self.chime_in_last[chat] = sent_at if sent_at is not None else time.time()
+        self.followup.record_delivered(chat, [source], text, chime_in, history, sent_at=sent_at)
+
+    def _clear_batch_annotations(self) -> None:
+        """Discard annotations whose associated reply may have been removed."""
+        self.last_voice_meta = None
+        self.last_sticker_meta = None
+        self.last_go_online = False
+
+    @staticmethod
+    def _group_reply_source(
+        reply: str, reference: Optional[int], unreplied: List[ChatMessage],
+        history: List[ChatMessage], direct_ids: set[int],
+    ) -> Optional[ChatMessage]:
+        if reference is not None:
+            if not 1 <= reference <= len(unreplied):
+                return None
+            target = unreplied[reference - 1]
+            named = _named_messages(unreplied)
+            candidates = _mentioned_messages(reply, named) if reply.startswith("@") else named
+            return target if any(m is target for m in candidates) else None
+
+        targets = _reply_target_messages(reply, unreplied)
+        if len(targets) > 1:
+            # An unaddressed image can be context for the sender's adjacent text.
+            targets = [
+                msg for msg in targets
+                if msg.message_type != "image" or id(msg) in direct_ids or _is_other_directed(msg, history)
+            ]
+        return targets[0] if len(targets) == 1 else None
+
+    def _revision_keeps_sources(
+        self, chat_name: str, unreplied: List[ChatMessage], history: List[ChatMessage],
+        drafts: List[Tuple[str, Optional[int]]], revisions: List[Tuple[str, Optional[int]]],
+    ) -> bool:
+        direct_ids = {id(msg) for msg in self.direct_reply_triggers(chat_name, unreplied, history)}
+        original = iter(
+            self._group_reply_source(text, ref, unreplied, history, direct_ids) for text, ref in drafts
+        )
+        for text, ref in revisions:
+            target = self._group_reply_source(text, ref, unreplied, history, direct_ids)
+            if target is None or not any(source is target for source in original):
+                return False
+        return True
+
     def _chime_in_target_pairs(
         self,
         chat_name: str,
         unreplied: List[ChatMessage],
         replies: List[str],
+        reply_to: List[Optional[int]],
         history: Optional[List[ChatMessage]] = None,
-    ) -> List[Tuple[int, List[ChatMessage]]]:
-        """返回本轮允许放行的主动插话 (reply_index, target_msgs) 列表，兼容含空格昵称。"""
-        if not replies or not self.is_chime_in_enabled(chat_name) or not self.chime_in_allowed(chat_name):
+    ) -> List[Tuple[int, ChatMessage]]:
+        """Find unambiguously addressed proactive replies eligible for image enrichment."""
+        if not replies or not self.chime_in_allowed(chat_name):
             return []
-        from src.reply.relationship_store import RelationshipEngine
-        direct_on = self.is_direct_group_reply_enabled(chat_name)
-        pairs: List[Tuple[int, List[ChatMessage]]] = []
-        for idx, reply in enumerate(replies):
-            matched_msg = RelationshipEngine._reply_target_msg(reply, unreplied)
-            target = matched_msg.sender if matched_msg is not None else _reply_target(reply, unreplied)
-            msgs = [m for m in unreplied if _same_person(m.sender, target)] if target else []
-            if not direct_on and target and not msgs:
-                continue
-            msgs = msgs or unreplied
-            if self._has_reply_trigger(chat_name, msgs, history):
-                continue
-            if self._is_at_other_only(msgs):
-                continue
-            pairs.append((idx, msgs))
+        history = history or []
+        routes, _ = self._group_reply_routes(chat_name, unreplied, history)
+        direct_ids = {message_id for message_id, route in routes.items() if route in _DIRECT_REPLY_ROUTES}
+        pairs = []
+        for idx, (reply, reference) in enumerate(zip(replies, reply_to)):
+            target = self._group_reply_source(reply, reference, unreplied, history, direct_ids)
+            if target is not None and routes[id(target)] == "chime":
+                pairs.append((idx, target))
         return pairs
 
-    def _apply_chime_in_limit(self, chat_name: str, unreplied: List[ChatMessage],
-                              replies: List[str], history: Optional[List[ChatMessage]] = None) -> Tuple[List[str], set]:
-        """群聊回复逐条判断（不管 LLM 标没标 chime_in）：对象有现有触发的照常发；其余算主动插话，冷却中或 @别人 丢弃，放行则开始冷却。"""
-        chime_on = self.is_chime_in_enabled(chat_name)
+    def _apply_chime_in_limit(
+        self, chat_name: str, unreplied: List[ChatMessage],
+        replies: List[str], reply_to: List[Optional[int]], history: Optional[List[ChatMessage]] = None,
+    ) -> List[_GroupReply]:
+        """Plan replies without opening a cooldown or follow-up window."""
         direct_on = self.is_direct_group_reply_enabled(chat_name)
-        now_dt = datetime.now()
-        in_quiet = self.in_chime_in_quiet_hours(chat_name, now=now_dt)
-        allowed = self.chime_in_allowed(chat_name, now=now_dt)
-        kept, fresh_targets, dropped, dropped_at_other, chimed = [], set(), [], [], False
-        for reply in replies:
-            target = _reply_target(reply, unreplied)
-            # 认不出对象、或对象对不上任何未读时按整批判断（偏保守：批里有触发就不当插话）
-            msgs = [m for m in unreplied if _same_person(m.sender, target)] if target else []
-            # 单独关闭入口时，不允许模型用未获准的 @ 对象绕过筛选。
-            if (not chime_on or not direct_on) and target and not msgs:
-                continue
-            msgs = msgs or unreplied
-            if self._has_reply_trigger(chat_name, msgs, history):
+        chime_allowed = self.chime_in_allowed(chat_name)
+        history = history or []
+        routes, _ = self._group_reply_routes(chat_name, unreplied, history)
+        direct_ids = {message_id for message_id, route in routes.items() if route in _DIRECT_REPLY_ROUTES}
+        kept = []
+        for reply, reference in zip(replies, reply_to):
+            target = self._group_reply_source(reply, reference, unreplied, history, direct_ids)
+            if target is None:
+                _logger.info("[ChimeIn] '%s' 回复所对应的未读消息无法确认，丢弃: %s", chat_name, reply)
+            elif id(target) in direct_ids:
                 if direct_on:
-                    kept.append(reply)
-            elif self._is_at_other_only(msgs):
-                dropped_at_other.append(reply)
-            elif allowed:
-                kept.append(reply)
-                chimed = True
-                if target:
-                    fresh_targets.add(target)
+                    kept.append(_GroupReply(reply, target))
+            elif routes[id(target)] == "other":
+                self.last_chime_in_dropped = True
+                _logger.info("[ChimeIn] '%s' 目标消息指向他人，丢弃主动插话: %s", chat_name, reply)
+            elif chime_allowed:
+                kept.append(_GroupReply(reply, target, chime_in=True))
+                chime_allowed = False
             else:
-                dropped.append(reply)
-        if chimed:
-            self.chime_in_last[chat_name] = time.time()
-        if dropped_at_other:
-            self.last_chime_in_dropped = True
-            _logger.info("[ChimeIn] '%s' 目标消息为 @别人，丢弃主动插话: %s", chat_name, dropped_at_other)
-        if dropped:
-            self.last_chime_in_dropped = True
-            if not chime_on:
-                reason = "已关闭"
-            elif in_quiet:
-                reason = "深夜静默时段"
-            else:
-                reason = "冷却中"
-            _logger.info("[ChimeIn] '%s' %s，丢弃主动插话: %s", chat_name, reason, dropped)
-        return kept, fresh_targets
+                self.last_chime_in_dropped = True
+                _logger.info("[ChimeIn] '%s' 本轮不再主动插话，丢弃: %s", chat_name, reply)
+        return kept
 
     def direct_reply_triggers(
         self,
@@ -1615,16 +1899,29 @@ class ReplyGenerator:
         history: Optional[List[ChatMessage]] = None,
     ) -> List[ChatMessage]:
         """返回有明确直接触发（@我、提到我、引用我、followup 接话）的未读消息子集；纯主动插话返回空列表。"""
-        candidates = [s for s, _ in self.followup.candidates(chat_name, history=history)]
-        hist = history or []
-        return [
-            m
-            for m in unreplied
-            if m.is_at_me
-            or mentions_bot(m.text)
-            or _quotes_self(m, hist)
-            or any(_same_person(m.sender, s) for s in candidates)
-        ]
+        routes, _ = self._group_reply_routes(chat_name, unreplied, history or [])
+        return [m for m in unreplied if routes[id(m)] in _DIRECT_REPLY_ROUTES]
+
+    def _group_reply_routes(
+        self, chat_name: str, unread: List[ChatMessage], history: List[ChatMessage],
+    ) -> Tuple[Dict[int, str], Dict[int, _FollowupAnchor]]:
+        followups = self.followup.message_candidates(chat_name, unread, history)
+        routes = {}
+        for msg in unread:
+            route = _explicit_reply_route(msg, history)
+            if (msg.quoted_text or "").strip():
+                followups.pop(id(msg), None)
+            if route is None:
+                if _is_other_directed(msg, history):
+                    route = "other"
+                elif mentions_bot(msg.text):
+                    route = "named"
+                elif id(msg) in followups:
+                    route = "followup"
+                else:
+                    route = "chime"
+            routes[id(msg)] = route
+        return routes, followups
 
     def _has_reply_trigger(self, chat_name: str, unreplied: List[ChatMessage],
                            history: Optional[List[ChatMessage]] = None) -> bool:
@@ -1677,6 +1974,19 @@ class ReplyGenerator:
                 return parts[:3]
         return [text.replace("\n", " ")]
 
+    def _parse_reply_references(self, text: str, count: int) -> List[Optional[int]]:
+        """Align unread message numbers with the nonempty parsed replies."""
+        if not count:
+            return []
+        data = self._extract_json(text) if text else None
+        if data is None or "reply_to" not in data:
+            return [None] * count
+        refs = data["reply_to"]
+        raw_replies = data.get("replies")
+        if not isinstance(raw_replies, list) or not isinstance(refs, list) or len(refs) != len(raw_replies):
+            return [0] * count
+        return [ref if type(ref) is int else 0 for reply, ref in zip(raw_replies, refs) if reply.strip()][:count]
+
     def _load_skill_manifest(self) -> List[Dict[str, str]]:
         """扫描 skills/ 目录，返回技能清单（name + trigger 描述），不含正文。"""
         skills_dir = Path(__file__).parent.parent.parent / "skills"
@@ -1707,15 +2017,41 @@ class ReplyGenerator:
             return md_file.read_text(encoding="utf-8").strip()
         return ""
 
-    def _route_skills(self, user_text: str, context_messages: Optional[List[Tuple[str, str]]] = None,
-                      is_group: bool = False, deadline: Optional[float] = None) -> Tuple[List[str], bool]:
-        """选择一个 skill，并判断是否适合用称呼回应当前发言者。"""
-        if not user_text or not self.llm_client:
-            return [], False
+    def _group_reply_addresses(
+        self, chat_name: str, targets: Dict[int, ChatMessage], history: List[ChatMessage],
+    ) -> Dict[int, str]:
+        if self.memory_engine is None:
+            return {}
+        ambiguous = _ambiguous_profile_names(chat_name, history)
+        recent_self = [msg.text or "" for msg in history if msg.sender_type == SenderType.SELF][-3:]
+        by_sender: Dict[Tuple[str, str], Optional[str]] = {}
+        addresses = {}
+        for index, msg in targets.items():
+            if not msg.sender or msg.sender in _UNKNOWN_SENDERS or _profile_name(msg) in ambiguous:
+                continue
+            sender = _sender_key(msg)
+            if sender not in by_sender:
+                recorded = self.memory_engine.get_user_address(msg.sender, chat_name)
+                by_sender[sender] = (
+                    recorded if isinstance(recorded, str) and recorded
+                    and all(recorded not in text for text in recent_self) else None
+                )
+            if name := by_sender[sender]:
+                addresses[index] = name
+        return addresses
+
+    def _route_skills(
+        self, user_text: str, context_messages: Optional[List[Tuple[str, str]]] = None,
+        is_group: bool = False, deadline: Optional[float] = None,
+        *, indexed_messages: Optional[Dict[int, str]] = None,
+    ) -> Dict[int, Tuple[Optional[str], bool]]:
+        """按未读消息编号返回各自的技能和称呼判断。"""
+        if not self.llm_client or not (indexed_messages or user_text):
+            return {}
 
         manifest = self._load_skill_manifest() if self.enable_skills else []
         if not manifest and not is_group:
-            return [], False
+            return {}
 
         task = "判断当前群聊消息是否适合在回复中用称呼。"
         schema = '{"warm_address":false}'
@@ -1733,7 +2069,7 @@ class ReplyGenerator:
                 f'  <available_skills>\n{skill_list}\n  </available_skills>\n'
                 f'  <tie_break_order>{xml_escape(priority_hint)}</tie_break_order>\n'
                 '  <selection_rules>\n'
-                '    <rule>只选择语义最匹配的一个 skill；不要仅凭单个关键词判断。</rule>\n'
+                '    <rule>每条消息只选择语义最匹配的一个 skill，结合完整意图判断。</rule>\n'
                 '    <rule>结合聊天类型、当前消息和最近对话判断完整意图。</rule>\n'
                 '    <rule>没有匹配项时返回空数组。</rule>\n'
                 '  </selection_rules>\n'
@@ -1750,12 +2086,21 @@ class ReplyGenerator:
             )
             context_block = f"<recent_messages>\n{lines}\n</recent_messages>\n"
 
+        if indexed_messages is not None:
+            task = "逐条判断未读消息适用的沟通场景和称呼，分别返回各自的 index，保留消息编号。"
+            item_schema = '{"index":1,"skills":[],"warm_address":false}' if manifest else '{"index":1,"warm_address":false}'
+            schema = f'{{"routes":[{item_schema}]}}'
+            current_block = "<unread>\n" + "\n".join(indexed_messages.values()) + "\n</unread>"
+        else:
+            current_block = f"<current_message>{xml_escape(user_text)}</current_message>"
+
+        max_tokens = min(4096, max(512, 80 * len(indexed_messages or {})))
         router_prompt = (
             '<skill_routing_request>\n'
             f'  <task>{task}</task>\n'
             f'  <conversation type="{xml_escape(chat_type, quote=True)}">\n'
             f'{context_block}'
-            f'    <current_message>{xml_escape(user_text)}</current_message>\n'
+            f'    {current_block}\n'
             '  </conversation>\n'
             f'{skill_block}'
             '  <addressing>如果这条消息适合用称呼表达关心或祝贺，把 warm_address 设为 true。'
@@ -1775,7 +2120,7 @@ class ReplyGenerator:
                     "timestamp": time.time(),
                     "messages": [{"role": "user", "content": router_prompt[:500] + "..." if len(router_prompt) > 500 else router_prompt}],
                     "temperature": 0.0,
-                    "max_tokens": 256,
+                    "max_tokens": max_tokens,
                 })
             raw = self.llm_client.chat(
                 messages=[
@@ -1783,7 +2128,7 @@ class ReplyGenerator:
                     {"role": "user", "content": router_prompt},
                 ],
                 temperature=0.0,
-                max_tokens=512,
+                max_tokens=max_tokens,
                 timeout=max(1.0, deadline - time.time()) if deadline is not None else 20.0,
                 response_format={"type": "json_object"},
             )
@@ -1801,25 +2146,30 @@ class ReplyGenerator:
             if raw_str:
                 data = self._extract_json(raw_str)
                 if isinstance(data, dict):
-                    matched = data.get("skills", [])
-                    warm_address = data.get("warm_address") is True
-                    if not isinstance(matched, list) or not all(isinstance(name, str) for name in matched):
-                        return [], warm_address
-                    # 过滤有效 skill
-                    valid = {s["name"] for s in manifest}
-                    result = [name for name in matched if name in valid]
-                    # 强制单选：如果返回多个，按优先级取最高者
-                    if len(result) > 1:
-                        priority_map = {name: idx for idx, name in enumerate(_SKILL_PRIORITY)}
-                        chosen = min(result, key=lambda x: priority_map.get(x, 9999))
-                        _logger.info(
-                            f"[SkillRouter] 用户消息: {user_text[:30]}... -> 多技能 {result}，按优先级选定: {chosen}"
+                    items = data.get("routes") if indexed_messages is not None else [{**data, "index": 1}]
+                    if not isinstance(items, list):
+                        return {}
+                    valid_indices = indexed_messages.keys() if indexed_messages is not None else {1}
+                    valid_skills = {skill["name"] for skill in manifest}
+                    priorities = {name: rank for rank, name in enumerate(_SKILL_PRIORITY)}
+                    results = {}
+                    duplicates = set()
+                    for item in items:
+                        index = item.get("index") if isinstance(item, dict) else None
+                        if type(index) is not int or index not in valid_indices:
+                            continue
+                        if index in results:
+                            duplicates.add(index)
+                            continue
+                        matched = item.get("skills")
+                        names = (
+                            [name for name in matched if isinstance(name, str) and name in valid_skills]
+                            if isinstance(matched, list) else []
                         )
-                        result = [chosen]
-                    _logger.info(f"[SkillRouter] 用户消息: {user_text[:30]}... -> 匹配技能: {result}")
-                    return result, warm_address
-                else:
-                    _logger.warning(f"[SkillRouter] 用户消息: {user_text[:30]}... -> 未找到 JSON，原始响应: {raw_str[:100]}")
+                        skill = min(names, key=lambda name: priorities.get(name, 9999), default=None)
+                        results[index] = (skill, item.get("warm_address") is True)
+                    return {index: result for index, result in results.items() if index not in duplicates}
+                _logger.warning("[SkillRouter] 未找到 JSON，原始响应: %s", raw_str[:100])
         except Exception as e:
             _logger.warning(f"[SkillRouter] 路由异常: {type(e).__name__}: {e}")
             if hasattr(self, 'last_generation_trace') and isinstance(self.last_generation_trace, list):
@@ -1829,7 +2179,7 @@ class ReplyGenerator:
                     "timestamp": time.time(),
                     "error": f"{type(e).__name__}: {e}",
                 })
-        return [], False
+        return {}
 
     def _system_prompt(self, enable_reply_restraint: Optional[bool] = None,
                        unreplied: Optional[List[ChatMessage]] = None,
@@ -1993,7 +2343,9 @@ class ReplyGenerator:
 
     @staticmethod
     def _message_element(m: ChatMessage, index: int, enable_timestamps: bool,
-                         handled: Optional[bool] = None) -> str:
+                         handled: Optional[bool] = None, *, member: Optional[int] = None,
+                         reply_route: Optional[str] = None, followup: Optional[_FollowupAnchor] = None,
+                         warm_reply_name: str = "") -> str:
         role = "self" if m.sender_type == SenderType.SELF else "other"
         attrs = [
             f'index="{index}"',
@@ -2002,7 +2354,18 @@ class ReplyGenerator:
         ]
         if handled is not None:
             attrs.append(f'handled="{str(handled).lower()}"')
+        if member is not None:
+            attrs.append(f'member="{member}"')
+        if reply_route is not None:
+            attrs.append(f'reply_route="{reply_route}"')
         content = xml_escape(ReplyGenerator._format_message_line(m, enable_timestamps))
+        if followup is not None:
+            content += (
+                f"<followup_context><member_message>{xml_escape((followup.source_text or '')[:360])}</member_message>"
+                f"<bot_reply>{xml_escape(followup.prompt_reply)}</bot_reply></followup_context>"
+            )
+        if warm_reply_name:
+            content += f"<warm_reply_name>{xml_escape(warm_reply_name)}</warm_reply_name>"
         return f"<message {' '.join(attrs)}>{content}</message>"
 
     def _build_user_prompt(self, unreplied: List[ChatMessage], all_messages: List[ChatMessage],
@@ -2011,7 +2374,7 @@ class ReplyGenerator:
                            enable_unread_dedup: Optional[bool] = None,
                            enable_timestamps: Optional[bool] = None,
                            tools_context: str = "",
-                           warm_reply_name: str = "") -> str:
+                           warm_reply_names: Optional[Dict[int, str]] = None) -> str:
         """构建边界明确的动态请求：会话、记忆、缓存、历史和未读。"""
         if enable_time_awareness is None:
             enable_time_awareness = self.enable_time_awareness
@@ -2022,15 +2385,11 @@ class ReplyGenerator:
 
         from datetime import datetime
         chat_name = unreplied[-1].chat_name if unreplied else ""
-        is_at = any(getattr(m, "is_at_me", False) for m in unreplied)
         now_dt = datetime.now()
         session_fields = [
             f"<chat_name>{xml_escape(chat_name)}</chat_name>",
             f"<chat_type>{'group' if is_group else 'private'}</chat_type>",
-            f"<mentioned>{str(is_at).lower()}</mentioned>",
         ]
-        if warm_reply_name:
-            session_fields.append(f"<warm_reply_name>{xml_escape(warm_reply_name)}</warm_reply_name>")
         from src.reply.relationship import describe_relationships
         unread_ids = {id(message) for message in unreplied}
         relations = describe_relationships(
@@ -2111,9 +2470,10 @@ class ReplyGenerator:
                 # 本批发言人的精简个人记忆：去重，最近发言的在前，最多 3 人，各自按本人消息话题过滤
                 senders: List[str] = []
                 sender_texts: Dict[str, List[str]] = {}
+                ambiguous = _ambiguous_profile_names(chat_name, [*all_messages, *unreplied])
                 for m in reversed(unreplied):
-                    name = (m.sender or "").split(" @")[0]
-                    if name and name != "我":
+                    name = _profile_name(m)
+                    if m.sender_type == SenderType.OTHER and name and name != "我" and name not in ambiguous:
                         if name not in senders:
                             senders.append(name)
                         if m.text:
@@ -2190,26 +2550,29 @@ class ReplyGenerator:
             consumed_self_items = []
 
         unread_items = []
+        member_numbers: Dict[Tuple[str, str], int] = {}
+        routes, followups = self._group_reply_routes(chat_name, unreplied, all_messages) if is_group else ({}, {})
+        warm_reply_names = warm_reply_names or {}
         for i, m in enumerate(unreplied, 1):
             ts = getattr(m, "create_time", None)
             already_handled = bool(
-                enable_unread_dedup and ts and any(
+                enable_unread_dedup and ts and routes.get(id(m)) not in _DIRECT_REPLY_ROUTES and any(
                     hm.sender_type == SenderType.SELF
                     and hm.reply_time
                     and hm.reply_time > ts
                     for hm in history_messages
                 )
             )
-            unread_items.append(self._message_element(m, i, enable_timestamps, already_handled))
+            member, reply_route = None, None
+            if is_group and m.sender_type == SenderType.OTHER:
+                member = member_numbers.setdefault(_sender_key(m), len(member_numbers) + 1)
+                reply_route = routes[id(m)]
+            unread_items.append(self._message_element(
+                m, i, enable_timestamps, already_handled, member=member, reply_route=reply_route,
+                followup=followups.get(id(m)) if reply_route != "other" else None,
+                warm_reply_name=warm_reply_names.get(id(m), ""),
+            ))
         sections.append("<unread>\n" + "\n".join(unread_items) + "\n</unread>")
-
-        if is_group:
-            followup_items = [
-                f'<candidate sender="{xml_escape(s, quote=True)}" remaining_rounds="{r}"/>'
-                for s, r in self.followup.candidates(chat_name, history=all_messages)
-            ]
-            if followup_items:
-                sections.append("<followup_candidates>\n" + "\n".join(followup_items) + "\n</followup_candidates>")
 
         if consumed_self_items:
             sections.append(
@@ -2224,13 +2587,26 @@ class ReplyGenerator:
             "<rule>幽默新增内容只能是对 unread 措辞或表达行为的非事实评价、反转或文字游戏；若引入来源中没有的具体人物、物品、交易、事件或行为，必须丢弃。</rule>",
             "<rule>普通闲聊和简短接话默认省略称呼。安慰、称赞或接住夸奖时，如果对象明确、关系合适，"
             "第一次接住这个情绪时优先在正文自然叫一次对方，把昵称融进这句话。"
-            "独立称呼放在句首时用逗号接正文。昵称在「不愧是阿棠」「阿棠牛逼」「可怜的阿棠」这类句子中跟着语法走。"
-            "群聊正文只用 warm_reply_name 给出的叫法，它在个人档案中有当前群其他成员实际使用的记录。"
-            "本轮没有可用的称呼提示时，直接接话。开头的 @ 是回复对象标记，可以用来标识发送者。"
+            "独立称呼放在句首时紧跟中文逗号，如「阿棠，等一晚上是真磨人」。昵称在「不愧是阿棠」「阿棠牛逼」「可怜的阿棠」这类句子中跟着语法走。"
+            "群聊正文只用 reply_to 对应消息的 warm_reply_name，它在个人档案中有当前群其他成员实际使用的记录。"
+            "填写 reply_to 即可指定回复对象。用了档案称呼就直接从正文开始。需要 @ 时，照写所选消息的发送者显示名。"
+            "这条消息没有称呼提示时，直接接话。"
             "显示名、仅列为别名的字符串和个人档案里的本名，单独出现时都不能作为正文称呼。"
-            "刚叫过同一个人、称呼很拗口或身份不确定时，可以直接接他的话。</rule>",
+            "同一个人本批最多在正文叫一次。刚叫过对方、称呼很拗口或身份不确定时，可以直接接他的话。</rule>",
         ]
-        if warm_reply_name:
+        if is_group:
+            guard_rules.append(
+                '<rule>群聊的每条 replies 都要用 reply_to 标明它实际回应的 unread 消息 index。'
+                '例如 {"replies":["在呀","厉害"],"reply_to":[2,4]}。两个数组按顺序一一对应。'
+                'member 是本轮成员编号。不同 member 表示不同人，即使显示名相同也分别回应各自的问题。'
+                'reply_route 是程序对该条消息的判断：at 是 @ 我，quote 是引用我，named 是叫我，followup 是续聊。'
+                '前四类可以直接接话。other 保持安静。chime 只按主动插话条件判断。'
+                '同一个人连发也要选具体消息。'
+                '只要所选消息带有 followup_context，就先用其中的 member_message 和 bot_reply 还原该成员的追问，at 和 named 也一样。'
+                'bot_reply 是已经发给该成员的正文；其他成员的地点、数字和口令各有归属。'
+                '按所选消息的语气回应，带 for_unread 的技能仅适用于列出的消息编号。</rule>'
+            )
+        if warm_reply_names:
             guard_rules.append(
                 "<rule>如果本轮决定安慰、称赞或接夸，且语境合适，优先把 warm_reply_name 融进一句完整的正文。"
                 "例如夸人可以说「不愧是某某」「神了，某某」，轻松受挫时可以说「可怜的某某」。"
@@ -2238,7 +2614,7 @@ class ReplyGenerator:
             )
         if consumed_self_items:
             guard_rules.extend([
-                "<rule>consumed_self_replies 是你已经发过的话，用来了解你刚才说过什么、保持前后一致，不用于模仿。开头有「@昵称」的，回复对象就是这个人；没有的，回复对象是序号在它之前、最近一条你回应过的消息（@ 你、引用你或接你话）的发送者。</rule>",
+                "<rule>consumed_self_replies 是你已经发过的话，用来保持前后一致和检查重复。续聊的对应原话以该条未读的 followup_context 为准。</rule>",
                 "<rule>不得照抄其中的句子，不得重复用过的梗和包袱。名字、数字、玩法和已经说过的事实可以再用；不为了换说法另造情节。</rule>",
                 "<rule>可以接着已经聊过的话题回应，立场和事实与之前保持一致；但不得在已用的梗上继续加戏（新增动作、状态或场景）。</rule>",
                 "<rule>unread 再次提到已聊过的内容（追问、撒娇、求情、抱怨）时，顺着话题回应。没有新内容时可以不回，不必另编一句。</rule>",

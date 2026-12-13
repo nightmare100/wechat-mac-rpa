@@ -227,3 +227,116 @@ def test_answers_stay_private_until_mentioned_and_only_latest_batch_is_sent(monk
     monkeypatch.setattr("src.bot.study_quiz.time.monotonic", lambda: expiry + 1)
     flow.poll("题群", "a@chatroom")
     assert all(not path.exists() for path in paths)
+
+
+def test_command_supports_topic_format_a_and_b():
+    requests = parse_command(
+        "出题：数学-二次函数-2x2，物理(浮力)-1x2，高中化学（酸碱盐）-2×1，化学-pH计算-1X1，英语-1x1"
+    )
+    assert [(r.subject, r.topic, r.difficulty, r.count, r.level) for r in requests] == [
+        ("数学", "二次函数", 2, 2, "初中"),
+        ("物理", "浮力", 1, 2, "初中"),
+        ("化学", "酸碱盐", 2, 1, "高中"),
+        ("化学", "pH计算", 1, 1, "初中"),
+        ("英语", "", 1, 1, "初中"),
+    ]
+    for bad in ("出题：数学()-1x1", "出题：数学--1x1", "出题：数学-!!!-1x1", "出题：数学-二次函数-3x1"):
+        with pytest.raises(QuizError):
+            parse_command(bad)
+
+
+def test_topic_matching_direct_lexicon_and_patterns():
+    from src.study_quiz.topics import matches_topic
+
+    assert matches_topic("数学", "", "任意题目")
+    assert matches_topic("数学", "二次函数", "已知抛物线的顶点坐标为(1, 2)")
+    assert matches_topic("数学", "二次函数", "已知函数 y = 2x^2 - 4x + 1")
+    assert matches_topic("物理", "浮力", "将木块浸没在水中，求排开水的重力")
+    assert matches_topic("化学", "酸碱盐", "测得某溶液的 pH 为 12，滴加酚酞")
+    assert matches_topic("化学", "酸碱盐", "向氢氧化钠溶液中滴加稀盐酸")
+    assert matches_topic("数学", "手拉手模型", "本题考察手拉手模型证明")
+    assert matches_topic("数学", "二次函数", "求最值", filename="2026二次函数专题.pdf")
+
+    assert not matches_topic("物理", "浮力", "求串联电路中的总电阻")
+    assert not matches_topic("数学", "手拉手模型", "求圆的周长")
+    assert not matches_topic("物理", "二次函数", "已知抛物线运动轨迹")
+
+
+def test_question_bank_filters_by_topic_and_reports_topic_in_shortage(tmp_path, monkeypatch):
+    from src.study_quiz import bank as bank_mod
+    from src.study_quiz.answers import AnswerFinder
+
+    pdf = tmp_path / "2026初三数学试卷.pdf"
+    pdf.touch()
+    lines = [
+        _Line(0, .1, .10, .12, "一、选择题"),
+        _Line(0, .1, .15, .17, "1. 已知抛物线 y = x^2 - 2x + 3 的顶点坐标为（ ）。"),
+        _Line(0, .1, .35, .37, "2. 如图，在圆 O 中，AB 为直径，求弦长。"),
+        _Line(0, .1, .55, .57, "3. 已知三角形 ABC 相似于三角形 DEF，求相似比。"),
+        _Line(0, .1, .80, .82, "参考答案"),
+    ]
+    parsed = _paper_questions(pdf, lines, "数学")
+    assert len(parsed) == 3
+
+    monkeypatch.setattr(bank_mod, "_index_pdf", lambda *args, **kwargs: (parsed, False))
+    monkeypatch.setattr(bank_mod, "_render", lambda q, ordinal: f"q-{q.number}-{ordinal}".encode())
+    monkeypatch.setattr(AnswerFinder, "find", lambda self, q, subj, ordinal: f"a-{q.number}-{ordinal}".encode())
+
+    result = bank_mod.QuestionBank(tmp_path).generate(parse_command("出题：数学-二次函数-1x2"))
+    assert result.images == (b"q-1-1",)
+    assert result.answers == (b"a-1-1",)
+    assert result.notices == ("初中数学（二次函数）难度 1：需要 2 道，找到 1 道有对应答案的题。",)
+
+
+def test_question_bank_deduplicates_duplicate_pdfs_and_persists_group_history(tmp_path, monkeypatch):
+    from src.study_quiz import bank as bank_mod
+    from src.study_quiz.answers import AnswerFinder
+
+    pdf_a = tmp_path / "嘉定区二模数学试卷.pdf"
+    pdf_b = tmp_path / "2026届嘉定初三数学二模试卷.pdf"
+    pdf_a.touch()
+    pdf_b.touch()
+
+    lines_a = [
+        _Line(0, .1, .10, .12, "一、选择题"),
+        _Line(0, .1, .15, .17, "1. 已知抛物线 y = x^2 - 2x + 3 的顶点坐标为（ ）。"),
+        _Line(0, .1, .35, .37, "2. 已知抛物线 y = -x^2 + 4x - 1 与 x 轴交于 A、B 两点，求 AB 的长。"),
+        _Line(0, .1, .55, .57, "3. 已知三角形 ABC 相似于三角形 DEF，求相似比。"),
+        _Line(0, .1, .80, .82, "参考答案"),
+    ]
+    # Second copy of the same exam with slight punctuation/OCR difference on Q1.
+    lines_b = [
+        _Line(0, .1, .10, .12, "一. 选择题"),
+        _Line(0, .1, .15, .17, "1、已知抛物线 y=x^2-2x+3 的顶点坐标为( )."),
+        _Line(0, .1, .35, .37, "2、已知抛物线 y=-x^2+4x-1 与x轴交于A、B两点，求AB的长。"),
+        _Line(0, .1, .55, .57, "3、已知三角形 ABC 相似于三角形 DEF，求相似比。"),
+        _Line(0, .1, .80, .82, "参考答案"),
+    ]
+    parsed_by_path = {
+        pdf_a: _paper_questions(pdf_a, lines_a, "数学"),
+        pdf_b: _paper_questions(pdf_b, lines_b, "数学"),
+    }
+
+    monkeypatch.setattr(bank_mod, "_index_pdf", lambda path, *args, **kwargs: (parsed_by_path[path], False))
+    monkeypatch.setattr(bank_mod, "_render", lambda q, ordinal: f"{q.number}".encode())
+    monkeypatch.setattr(AnswerFinder, "find", lambda self, q, subj, ordinal: f"ans-{q.number}".encode())
+
+    history_file = tmp_path / "history.json"
+    bank = bank_mod.QuestionBank(tmp_path, history_path=history_file)
+
+    # First batch asks for 1 question -> gets either Q1 or Q2.
+    first = bank.generate(parse_command("出题：数学-二次函数-1x1"), group_key="group-a")
+    assert len(first.images) == 1
+
+    # Reload bank from persisted history; second batch must get the other question, not a duplicate from pdf_b.
+    reloaded = bank_mod.QuestionBank(tmp_path, history_path=history_file)
+    second = reloaded.generate(parse_command("出题：数学-二次函数-1x2"), group_key="group-a")
+    assert len(second.images) == 1
+    assert second.images[0] != first.images[0]
+    assert {first.images[0], second.images[0]} == {b"1", b"2"}
+    assert "历史已出题已跳过" in second.notices[0]
+
+    # Another group has its own independent history and can still receive 2 distinct questions (never duplicating across pdf_a/pdf_b).
+    other_group = reloaded.generate(parse_command("出题：数学-二次函数-1x2"), group_key="group-b")
+    assert set(other_group.images) == {b"1", b"2"}
+    assert other_group.notices == ()

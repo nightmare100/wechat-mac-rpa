@@ -180,7 +180,7 @@ def test_live_reply_with_real_profile(monkeypatch, caplog):
     _check_model_response(generator, caplog, "真实档案模拟")
     hint = ""
     if generator.last_user_prompt:
-        hint = ElementTree.fromstring(generator.last_user_prompt).findtext("./session/warm_reply_name", "")
+        hint = ElementTree.fromstring(generator.last_user_prompt).findtext("./unread/message/warm_reply_name", "")
     print(f"场景判断 {_route_decision(generator)} | 本轮称呼提示 {hint or '无'} | 模型回复 {replies}")
     if expected_name:
         assert hint == expected_name, "本轮未选用该称呼"

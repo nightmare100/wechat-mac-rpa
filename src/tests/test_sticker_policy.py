@@ -174,13 +174,13 @@ def test_generator_injects_sticker_prompt_and_respects_group_config(tmp_path):
     gen.enable_react_tools = False
     gen.enable_chime_in = True
 
-    msg_a = ChatMessage(text="夸你", sender="李桑", sender_type=SenderType.OTHER, chat_name="群A")
+    msg_a = ChatMessage(text="夸你", sender="李桑", sender_type=SenderType.OTHER, chat_name="群A", is_at_me=True)
     gen.generate([msg_a], [msg_a], is_group=True)
     assert "<sticker_annotation>" in gen.last_system_prompt
     assert "开心、谢谢" in gen.last_system_prompt
     assert gen.last_sticker_meta == {"tag": "谢谢", "mode": "append"}
 
-    msg_b = ChatMessage(text="夸你", sender="李桑", sender_type=SenderType.OTHER, chat_name="群B")
+    msg_b = ChatMessage(text="夸你", sender="李桑", sender_type=SenderType.OTHER, chat_name="群B", is_at_me=True)
     gen.generate([msg_b], [msg_b], is_group=True)
     assert "<sticker_annotation>" not in gen.last_system_prompt
     assert gen.last_sticker_meta is None
@@ -188,6 +188,7 @@ def test_generator_injects_sticker_prompt_and_respects_group_config(tmp_path):
 
 def test_generator_iterate_preserves_or_updates_sticker_meta(monkeypatch):
     monkeypatch.setenv("CHIME_IN_COOLDOWN_MINUTES", "0")
+    monkeypatch.setattr("src.reply.generator.AT_KEEP_RATE", 1)
 
     class _LLM:
         def __init__(self, responses):
@@ -203,9 +204,9 @@ def test_generator_iterate_preserves_or_updates_sticker_meta(monkeypatch):
 
     # 1) Iterate 输出不含 sticker 键 → 保留主模型原有的 last_sticker_meta
     llm_keep = _LLM([
-        '{"replies": ["@李桑 谢谢呀！"], "sticker": {"tag": "谢谢", "mode": "append"}}',
+        '{"replies": ["@李桑 谢谢呀！"], "reply_to": [2], "sticker": {"tag": "谢谢", "mode": "append"}}',
         '{"decision": "fail", "issues": ["去掉感叹号"]}',
-        '{"replies": ["@李桑 谢谢呀"]}',
+        '{"replies": ["@李桑 谢谢呀"], "reply_to": [2]}',
     ])
     gen = ReplyGenerator(
         llm_client=llm_keep,
@@ -218,8 +219,10 @@ def test_generator_iterate_preserves_or_updates_sticker_meta(monkeypatch):
     gen.enable_chime_in = True
 
     msg = ChatMessage(text="夸你", sender="李桑", sender_type=SenderType.OTHER, chat_name="群A")
-    replies = gen.generate([msg], [msg], is_group=True)
+    batch = [ChatMessage("看见啦", "李桑", SenderType.OTHER, "群A"), msg]
+    replies = gen.generate(batch, batch, is_group=True)
     assert replies == ["@李桑 谢谢呀"]
+    assert gen.last_reply_source_messages == [msg]
     assert gen.last_iterate_count == 1
     assert gen.last_sticker_meta == {"tag": "谢谢", "mode": "append"}
 

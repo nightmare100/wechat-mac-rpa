@@ -1,4 +1,7 @@
 """Source selection and UI routing without starting the bot."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, RLock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,6 +23,7 @@ def test_cli_source_default_and_explicit_modes():
 def bot_stub(source="tracememo"):
     bot = WeChatBot.__new__(WeChatBot)
     bot.perception = SimpleNamespace(source_name=source, started_at=1000)
+    bot._window_lock = RLock()
     bot.sender = Mock(silent_mode=False)
     bot.global_store = Mock(chats={})
     bot.logger = Mock()
@@ -59,6 +63,60 @@ def test_vision_send_preserves_existing_flow(monkeypatch):
     bot.sender.send.assert_called_once()
 
 
+def test_parallel_text_and_file_sends_keep_their_opened_chat(monkeypatch):
+    from src.models.base import ActionResult
+
+    bot = bot_stub()
+    about_to_send = Event()
+    other_started = Event()
+    other_opened = Event()
+    resume = Event()
+    operations = []
+    current_chat = None
+
+    def open_chat(name):
+        nonlocal current_chat
+        current_chat = name
+        operations.append(("open", name))
+        if name == "乙群":
+            other_opened.set()
+        return True
+
+    def send_text(text, chat_name):
+        about_to_send.set()
+        assert resume.wait(3)
+        operations.append(("text", current_chat, text))
+        return ActionResult(True)
+
+    def send_file(path, chat_name):
+        operations.append(("file", current_chat, path))
+        return ActionResult(True)
+
+    def second_send():
+        other_started.set()
+        return bot._send_file_to_chat("乙群", "表.xlsx")
+
+    monkeypatch.setattr("src.bot.wechat_bot.ChatOpener", Mock(return_value=SimpleNamespace(open=open_chat)))
+    bot.sender.send.side_effect = send_text
+    bot.sender.send_file.side_effect = send_file
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(bot.send_to_chat, "甲群", "给甲群")
+        try:
+            assert about_to_send.wait(3)
+            second = pool.submit(second_send)
+            assert other_started.wait(3)
+            assert not other_opened.wait(0.1)
+            assert operations == [("open", "甲群")]
+        finally:
+            resume.set()
+        assert first.result(3).success and second.result(3).success
+
+    assert operations == [
+        ("open", "甲群"), ("text", "甲群", "给甲群"),
+        ("open", "乙群"), ("file", "乙群", "表.xlsx"),
+    ]
+
+
 def test_discards_preexisting_db_backlog_without_skipping_new_messages():
     bot = bot_stub()
     old = ChatMessage("旧", "甲", SenderType.OTHER, "群甲", create_time=999)
@@ -66,6 +124,44 @@ def test_discards_preexisting_db_backlog_without_skipping_new_messages():
     legacy = ChatMessage("旧 OCR", "甲", SenderType.OTHER, "群甲")
     assert bot._skip_source_startup_backlog("群甲", [old, new, legacy]) == [new]
     assert bot.global_store.mark_replied.call_count == 2
+
+
+def test_tracememo_send_snapshot_counts_only_matching_outgoing_ids():
+    bot = bot_stub()
+    lookup = bot.perception.recent_group_messages_by_name = Mock(return_value=[
+        ChatMessage("在呀", "自己", SenderType.SELF, "群甲", local_id=1, server_id="23", create_time=1000),
+        ChatMessage("在呀", "自己", SenderType.SELF, "群甲", server_id="24", create_time=1001),
+        ChatMessage("在呀", "甲", SenderType.OTHER, "群甲", local_id=2, create_time=1001),
+        ChatMessage("在呀", "自己", SenderType.SELF, "群甲", local_id=3, create_time=1001, message_type="image"),
+        ChatMessage("好的", "自己", SenderType.SELF, "群甲", local_id=4, create_time=1001),
+        ChatMessage("在呀", "自己", SenderType.SELF, "群甲", local_id=5, create_time=999),
+    ])
+
+    snapshot = bot._outgoing_text_snapshot("群甲", "在呀", 1000)
+
+    assert snapshot == Counter({("local", 1): 1, ("server", "24"): 1})
+    lookup.assert_called_once_with("群甲", 1000)
+
+
+def test_vision_send_snapshot_counts_own_text_in_the_expected_chat(monkeypatch):
+    bot = bot_stub("vision")
+    layout = SimpleNamespace(chat_name="群甲（25）")
+    bot.perception.capture = Mock()
+    bot.perception.ocr = Mock()
+    bot.perception.layout = Mock()
+    bot.perception.layout.parse.return_value = layout
+    extractor = Mock()
+    extractor.extract.return_value = [
+        ChatMessage("在\n呀", "自己", SenderType.SELF, "群甲"),
+        ChatMessage("在呀", "甲", SenderType.OTHER, "群甲"),
+    ]
+    monkeypatch.setattr("src.message.extractor.MessageExtractor", Mock(return_value=extractor))
+
+    assert bot._outgoing_text_snapshot("群甲", "在呀", 1000) == Counter({"visible": 1})
+    layout.chat_name = "群乙（25）"
+    with pytest.raises(RuntimeError, match="无法确认"):
+        bot._outgoing_text_snapshot("群甲", "在呀", 1000)
+    extractor.extract.assert_called_once_with(layout)
 
 
 def test_source_factory_selects_only_requested_receiver(monkeypatch):

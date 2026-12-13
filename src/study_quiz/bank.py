@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import random
 import re
 import unicodedata
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -14,6 +17,7 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from . import ALIASES, SUBJECTS, QuizError, QuizRequest, QuizResult
+from .topics import matches_topic
 
 DEFAULT_ROOT = Path("/Volumes/MasonMovingStore/study_son")
 _LOG = logging.getLogger(__name__)
@@ -54,6 +58,9 @@ _SHARED_STEM = re.compile(
 _SOURCE_FONT = "/System/Library/Fonts/STHeiti Medium.ttc"
 _IMAGE_WIDTH = 1450
 _MAX_SCANNED_PAPERS_PER_SUBJECT = 24
+_MAX_HISTORY_PER_GROUP = 500
+_MIN_FUZZY_FINGERPRINT_LEN = 16
+_DUPLICATE_SIMILARITY = 0.85
 
 
 @dataclass(frozen=True)
@@ -75,6 +82,39 @@ class _Question:
     last_page: int
     bottom: float
     context: tuple[_Line, _Line] | None = None
+    text: str = ""
+    fingerprint: str = ""
+
+
+def _build_fingerprint(context_text: str, stem: str) -> str:
+    body = re.sub(r"^\s*\d{1,2}\s*[.、)]\s*", "", unicodedata.normalize("NFKC", stem))
+    combined = f"{unicodedata.normalize('NFKC', context_text)} {body}"
+    return re.sub(r"[\W_]+", "", combined.lower())
+
+
+def _question_fingerprint(question: _Question) -> str:
+    fp = question.fingerprint or _build_fingerprint("", question.text)
+    if len(fp) >= 12:
+        return fp
+    return f"loc:{question.path.name}:{question.page}:{round(question.top, 3)}"
+
+
+def _is_duplicate_fingerprint(fp: str, seen_set: set[str], seen_list: list[str]) -> bool:
+    if fp in seen_set:
+        return True
+    if fp.startswith("loc:") or len(fp) < _MIN_FUZZY_FINGERPRINT_LEN:
+        return False
+    fp_len = len(fp)
+    for prev in seen_list:
+        if prev.startswith("loc:") or len(prev) < _MIN_FUZZY_FINGERPRINT_LEN:
+            continue
+        prev_len = len(prev)
+        lo, hi = (fp_len, prev_len) if fp_len <= prev_len else (prev_len, fp_len)
+        if lo / hi < 0.80:
+            continue
+        if SequenceMatcher(None, fp, prev, autojunk=False).ratio() >= _DUPLICATE_SIMILARITY:
+            return True
+    return False
 
 
 def _subject_pdfs(root: Path, request: QuizRequest) -> list[Path]:
@@ -255,8 +295,22 @@ def _paper_questions(
             or (context and re.search(r"分析|论证|评价|探究|说明.*理由|说说.*理由|推理|总结|谈谈|explain|why", stem, re.I))
             or (late and not points and "选择" not in section and subject in ("数学", "物理", "化学"))
         )
+        context_text = ""
+        if context is not None:
+            context_start_line, context_end_line = context
+            context_text = " ".join(
+                line.text.strip() for line in lines
+                if (context_start_line.page, context_start_line.top)
+                <= (line.page, line.top)
+                < (context_end_line.page, context_end_line.top)
+            )
+        full_text = " ".join(part for part in (section, context_text, stem) if part)
+        fingerprint = _build_fingerprint(context_text, stem)
         questions.append(
-            _Question(path, number, 2 if difficult else 1, first.page, max(0, first.top - .004), last_page, bottom, context)
+            _Question(
+                path, number, 2 if difficult else 1, first.page, max(0, first.top - .004),
+                last_page, bottom, context, full_text, fingerprint,
+            )
         )
     return questions
 
@@ -428,8 +482,38 @@ def _source_image(strips: list[Image.Image], label: str) -> bytes:
 
 
 class QuestionBank:
-    def __init__(self, root: Path = DEFAULT_ROOT):
+    def __init__(self, root: Path = DEFAULT_ROOT, history_path: Path | None = None):
         self.root = root
+        self.history_path = history_path
+        self._history: dict[str, list[str]] = self._load_history()
+
+    def _load_history(self) -> dict[str, list[str]]:
+        if self.history_path is None or not self.history_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.history_path.read_text(encoding="utf-8"))
+        except Exception:
+            _LOG.debug("读取历史出题记录失败: %s", self.history_path, exc_info=True)
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        history: dict[str, list[str]] = {}
+        for key, values in raw.items():
+            if isinstance(key, str) and isinstance(values, list):
+                cleaned = [v for v in values if isinstance(v, str) and v]
+                history[key] = cleaned[-_MAX_HISTORY_PER_GROUP:]
+        return history
+
+    def _save_history(self) -> None:
+        if self.history_path is None:
+            return
+        try:
+            self.history_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.history_path.with_suffix(self.history_path.suffix + ".tmp")
+            tmp.write_text(json.dumps(self._history, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.history_path)
+        except Exception:
+            _LOG.debug("保存历史出题记录失败: %s", self.history_path, exc_info=True)
 
     def _candidates(self, request: QuizRequest):
         paths = _subject_pdfs(self.root, request)
@@ -448,30 +532,50 @@ class QuestionBank:
             candidates, needs_ocr = read(path, False)
             if needs_ocr:
                 scans.append(path)
-            suitable = [question for question in candidates if question.difficulty == request.difficulty]
+            suitable = [
+                question for question in candidates
+                if question.difficulty == request.difficulty
+                and matches_topic(request.subject, request.topic, question.text, question.path.stem)
+            ]
             random.shuffle(suitable)
             yield from suitable
         for path in scans[:_MAX_SCANNED_PAPERS_PER_SUBJECT]:
             candidates, _ = read(path, True)
-            suitable = [question for question in candidates if question.difficulty == request.difficulty]
+            suitable = [
+                question for question in candidates
+                if question.difficulty == request.difficulty
+                and matches_topic(request.subject, request.topic, question.text, question.path.stem)
+            ]
             random.shuffle(suitable)
             yield from suitable
 
-    def generate(self, requests: tuple[QuizRequest, ...]) -> QuizResult:
+    def generate(self, requests: tuple[QuizRequest, ...], *, group_key: str = "") -> QuizResult:
         if not self.root.is_dir():
             raise QuizError("题库目录不可用，请检查本机文件。")
         from .answers import AnswerFinder
 
         finder = AnswerFinder(self.root)
         selected: set[tuple[Path, int, float]] = set()
+        batch_fps: list[str] = []
+        batch_fp_set: set[str] = set()
+        history = self._history.setdefault(group_key, [])
+        history_set = set(history)
+        history_dirty = False
         images = []
         answers = []
         notices = []
         for request in requests:
             delivered = 0
+            skipped_history = 0
             for question in self._candidates(request):
                 key = (question.path, question.page, question.top)
                 if key in selected:
+                    continue
+                fp = _question_fingerprint(question)
+                if _is_duplicate_fingerprint(fp, batch_fp_set, batch_fps):
+                    continue
+                if _is_duplicate_fingerprint(fp, history_set, history):
+                    skipped_history += 1
                     continue
                 ordinal = len(images) + 1
                 answer = finder.find(question, request.subject, ordinal)
@@ -484,12 +588,24 @@ class QuestionBank:
                     continue
                 answers.append(answer)
                 selected.add(key)
+                batch_fps.append(fp)
+                batch_fp_set.add(fp)
+                history.append(fp)
+                history_set.add(fp)
+                if len(history) > _MAX_HISTORY_PER_GROUP:
+                    del history[:-_MAX_HISTORY_PER_GROUP]
+                    history_set = set(history)
+                history_dirty = True
                 delivered += 1
                 if delivered == request.count:
                     break
             if delivered != request.count:
+                topic_label = f"（{request.topic}）" if request.topic else ""
+                extra = f"（另有 {skipped_history} 道历史已出题已跳过）" if skipped_history else ""
                 notices.append(
-                    f"{request.level}{request.subject}难度 {request.difficulty}："
-                    f"需要 {request.count} 道，找到 {delivered} 道有对应答案的题。"
+                    f"{request.level}{request.subject}{topic_label}难度 {request.difficulty}："
+                    f"需要 {request.count} 道，找到 {delivered} 道有对应答案的题。{extra}"
                 )
+        if history_dirty:
+            self._save_history()
         return QuizResult(tuple(images), tuple(notices), tuple(answers))

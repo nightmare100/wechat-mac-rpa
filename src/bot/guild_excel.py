@@ -1,6 +1,7 @@
 """Scoped group command for compiling guild screenshots into an Excel file."""
 
 import difflib
+import fcntl
 import hashlib
 import json
 import logging
@@ -12,7 +13,10 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -76,6 +80,21 @@ _SHEET_ALIASES = {"1队": "一队", "2队": "二队", "3队": "三队"}
 _CODEX_TIMEOUT_SECONDS = 300
 _IMAGE_EXTENSIONS = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
 _IMAGE_SEND_HINT = "提示：请不要折叠发送图片，并且发送图片后等待 30 秒左右再发送指令。"
+_EXCEL_HELP = (
+    "【公会 Excel 指令】\n\n"
+    "1. 识图整理\n"
+    "请读取小明的图片，工作表:一队，最终输出:12-11.xlsx\n"
+    f"先发战力和魔物得分截图，再发指令。请用发图者的完整群昵称，默认读取指令前 {_WINDOW_MINUTES} 分钟，"
+    f"最多 {_MAX_IMAGES} 张。可在末尾加「，时间:30分钟」。\n\n"
+    "2. 修改数据\n"
+    "请修改12-11.xlsx，工作表:一队，把小明的魔物得分改为861.39b\n"
+    "也可修改战力，或把数值改为清空。\n\n"
+    "3. 汇总本群 Excel\n"
+    "请汇总公会情报\n\n"
+    "4. 按日期汇总\n"
+    "请汇总12-01至12-11的公会魔物情报，最终输出:12月战报.xlsx\n"
+    "汇总时可省略输出文件名。"
+)
 
 
 class GuildExcelError(RuntimeError):
@@ -400,7 +419,7 @@ def _is_low_res_image(width: int, height: int) -> bool:
     return False
 
 
-def create_workbook(request, command, perception, directory, *, skill=_SKILL):
+def _prepare_workbook(request, command, perception, directory, *, skill=_SKILL):
     if not (skill / "SKILL.md").is_file() or not (skill / "scripts/export.py").is_file():
         raise GuildExcelError("本机缺少 guild-monster-excel 技能。")
     window_minutes = request.window_minutes
@@ -455,6 +474,15 @@ def create_workbook(request, command, perception, directory, *, skill=_SKILL):
         len(paths), request.nickname, request.sheet, request.filename, window_minutes, min_w, min_h,
     )
     records = _run_codex(request, paths, directory, skill)
+    return partial(_export_workbook, request, records, directory, skill)
+
+
+def create_workbook(request, command, perception, directory, *, skill=_SKILL):
+    export = _prepare_workbook(request, command, perception, directory, skill=skill)
+    return export()
+
+
+def _export_workbook(request, records, directory, skill):
     output = directory / request.filename
     try:
         subprocess.run(
@@ -742,6 +770,187 @@ def merge_group_workbooks(
     return summary
 
 
+def _sanitize_sheet_name(raw_name: str, fallback: str = "公会魔物") -> str:
+    cleaned = re.sub(r"[\\/*?:\[\]\x00-\x1f]+", "", (raw_name or "").strip()).strip("'").strip()
+    if len(cleaned) > 31:
+        cleaned = cleaned[:31].rstrip("'").strip()
+    if cleaned:
+        return cleaned
+    fb = re.sub(r"[\\/*?:\[\]\x00-\x1f]+", "", (fallback or "公会魔物").strip()).strip("'").strip()
+    return fb[:31] or "公会魔物"
+
+
+def _parse_report_number(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) and num >= 0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+    except ValueError:
+        return None
+    return num if math.isfinite(num) and num >= 0 else None
+
+
+def _extract_guild_report_rows(payload: dict) -> list[tuple[str, float | None, float | None]]:
+    """将 EnforceCli guild-report 返回的 members 与 bossScores 合并为 (name, power, score) 列表。"""
+    members_raw = payload.get("members")
+    boss_raw = payload.get("bossScores")
+    members_list = members_raw if isinstance(members_raw, list) else []
+    boss_list = boss_raw if isinstance(boss_raw, list) else []
+
+    score_by_uid: dict[str, float] = {}
+    score_by_name: dict[str, float] = {}
+    for item in boss_list:
+        if not isinstance(item, dict):
+            continue
+        score = _parse_report_number(item.get("score"))
+        if score is None:
+            continue
+        uid = str(item.get("userId") or item.get("UserId") or "").strip()
+        nick = str(item.get("nickName") or item.get("NickName") or "").strip()
+        if uid:
+            score_by_uid[uid] = score
+        if nick:
+            score_by_name[nick] = score
+
+    rows: list[tuple[str, float | None, float | None]] = []
+    seen_uids: set[str] = set()
+    seen_names: set[str] = set()
+
+    if members_list:
+        for item in members_list:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("userId") or item.get("UserId") or "").strip()
+            nick = str(item.get("nickName") or item.get("NickName") or uid).strip()
+            if not nick:
+                continue
+            if uid and uid in seen_uids:
+                continue
+            if not uid and nick in seen_names:
+                continue
+            if uid:
+                seen_uids.add(uid)
+            seen_names.add(nick)
+            power = _parse_report_number(item.get("battlePower") if "battlePower" in item else item.get("BattlePower"))
+            score = score_by_uid.get(uid) if uid and uid in score_by_uid else score_by_name.get(nick)
+            rows.append((nick, power, score))
+    else:
+        for item in boss_list:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("userId") or item.get("UserId") or "").strip()
+            nick = str(item.get("nickName") or item.get("NickName") or uid).strip()
+            if not nick:
+                continue
+            if uid and uid in seen_uids:
+                continue
+            if not uid and nick in seen_names:
+                continue
+            if uid:
+                seen_uids.add(uid)
+            seen_names.add(nick)
+            power = _parse_report_number(item.get("battlePower") if "battlePower" in item else item.get("BattlePower"))
+            score = _parse_report_number(item.get("score"))
+            rows.append((nick, power, score))
+
+    rows.sort(key=lambda row: (row[2] is None, -(row[2] or 0.0), -(row[1] or 0.0)))
+    return rows
+
+
+@contextmanager
+def _workbook_lock(workbook: Path):
+    """Serialize read-modify-replace across both writers and Bot processes."""
+    workbook = workbook.resolve()
+    workbook.parent.mkdir(parents=True, exist_ok=True)
+    lock = workbook.with_name(f".{workbook.name}.lock")
+    # Keep the lock file so all processes always lock the same inode.
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _publish_workbook(output: Path, workbook: Path, outbox: Path) -> Path:
+    """Keep the delivery snapshot independent of subsequent workbook updates."""
+    outbox.mkdir(parents=True, exist_ok=True)
+    delivery_dir = Path(mkdtemp(prefix="job-", dir=outbox))
+    delivery_file = delivery_dir / workbook.name
+    try:
+        shutil.copyfile(output, delivery_file)
+        with TemporaryDirectory(dir=workbook.parent, prefix=".update-") as stage:
+            staged_workbook = Path(stage) / workbook.name
+            shutil.copyfile(output, staged_workbook)
+            os.replace(staged_workbook, workbook)
+    except OSError:
+        delivery_file.unlink(missing_ok=True)
+        delivery_dir.rmdir()
+        raise
+    return delivery_file
+
+
+def write_guild_report_to_workbook(
+    payload: dict,
+    group_scope: str,
+    *,
+    filename: str | None = None,
+    sheet_name: str | None = None,
+    outbox: Path = _OUTBOX,
+    now: datetime | None = None,
+) -> tuple[Path, str, int, int, int]:
+    """将 EnforceCli guild-report 数据写入群隔离的 mm-dd.xlsx（同名公会工作表覆盖），返回发货快照与统计。"""
+    from openpyxl import Workbook, load_workbook
+
+    rows = _extract_guild_report_rows(payload)
+    if not rows:
+        raise GuildExcelError("未获取到工会魔物信息（返回数据为空）。")
+
+    target_filename = _validate_filename(filename or (now or datetime.now()).strftime("%m-%d.xlsx"))
+    guild_id = payload.get("guildId") or payload.get("GuildId")
+    raw_guild_name = sheet_name or str(payload.get("guildName") or payload.get("GuildName") or "").strip()
+    fallback_sheet = f"公会{guild_id}" if guild_id else "公会魔物"
+    actual_sheet = _sanitize_sheet_name(raw_guild_name, fallback=fallback_sheet)
+
+    outbox_dir = Path(outbox)
+    workbooks_dir = outbox_dir.parent / "workbooks"
+    group_key = hashlib.sha256((group_scope or "default").encode("utf-8")).hexdigest()
+    workbook_path = workbooks_dir / group_key / target_filename
+
+    with TemporaryDirectory(prefix="guild-report-excel-") as directory, _workbook_lock(workbook_path):
+        staged = Path(directory) / target_filename
+        if workbook_path.is_file():
+            shutil.copyfile(workbook_path, staged)
+            _drop_existing_sheet(staged, actual_sheet)
+
+        if staged.is_file():
+            book = load_workbook(staged)
+        else:
+            book = Workbook()
+            book.remove(book.active)
+        try:
+            sheet = book.create_sheet(actual_sheet)
+            sheet.column_dimensions["A"].width = 28
+            sheet.column_dimensions["B"].width = 18
+            sheet.column_dimensions["C"].width = 18
+            sheet.append(("名称", "战力", "魔物得分"))
+            for row_number, (name, power, score) in enumerate(rows, start=2):
+                sheet.append((name, _format_power(power), _format_score(score)))
+                sheet.cell(row_number, 1).data_type = "s"
+            book.save(staged)
+        finally:
+            book.close()
+
+        sheet_count, members_count, matched_count = _inspect_workbook_sheet(staged, actual_sheet)
+
+        delivery_file = _publish_workbook(staged, workbook_path, outbox_dir)
+
+    return delivery_file, actual_sheet, sheet_count, members_count, matched_count
+
+
 class GuildExcelFlow:
     """Append workbooks serially and deliver snapshots on the Bot's UI thread."""
 
@@ -751,7 +960,7 @@ class GuildExcelFlow:
         send_text,
         send_file,
         *,
-        worker=create_workbook,
+        worker=None,
         merger=merge_group_workbooks,
         outbox=_OUTBOX,
         group_config=None,
@@ -806,6 +1015,9 @@ class GuildExcelFlow:
     def handle(self, chat_name, message):
         if message.sender_type != SenderType.OTHER or message.message_type != "text":
             return None
+        if (message.text or "").strip() == "Excel帮助":
+            self.send_text(chat_name, _EXCEL_HELP)
+            return _EXCEL_HELP
         try:
             request = parse_command(message.text)
             edit_request = None if request is not None else parse_edit_command(message.text)
@@ -857,37 +1069,22 @@ class GuildExcelFlow:
         self.send_text(chat_name, reply)
         return reply
 
-    def _publish_workbook(self, output: Path, workbook: Path, filename: str) -> Path:
-        # 先保存发送时的版本。后续任务只替换主工作簿，不修改已交给微信的文件。
-        self.outbox.mkdir(parents=True, exist_ok=True)
-        delivery_dir = Path(mkdtemp(prefix="job-", dir=self.outbox))
-        delivery_file = delivery_dir / filename
-        try:
-            shutil.copyfile(output, delivery_file)
-            workbook.parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=workbook.parent, prefix=".update-") as stage:
-                staged_workbook = Path(stage) / filename
-                shutil.copyfile(output, staged_workbook)
-                os.replace(staged_workbook, workbook)
-        except OSError:
-            delivery_file.unlink(missing_ok=True)
-            delivery_dir.rmdir()
-            raise
-        return delivery_file
-
     def _append_workbook(self, request, command):
         # 群 ID 用作隔离范围，避免同名群互相读取统计数据。
         group_key = hashlib.sha256(command.chatroom_id.encode("utf-8")).hexdigest()
         workbook = self.workbooks / group_key / request.filename
         with TemporaryDirectory(prefix="guild-excel-") as directory:
             directory = Path(directory)
-            if workbook.is_file():
-                staged_input = directory / request.filename
-                shutil.copyfile(workbook, staged_input)
-                _drop_existing_sheet(staged_input, request.sheet)
-            output = self.worker(request, command, self.perception, directory)
-            _check_roster_overlap(output, workbook.parent, request.filename, request.sheet)
-            return self._publish_workbook(output, workbook, request.filename)
+            args = (request, command, self.perception, directory)
+            export = _prepare_workbook(*args) if self.worker is None else partial(self.worker, *args)
+            with _workbook_lock(workbook):
+                if workbook.is_file():
+                    staged_input = directory / request.filename
+                    shutil.copyfile(workbook, staged_input)
+                    _drop_existing_sheet(staged_input, request.sheet)
+                output = export()
+                _check_roster_overlap(output, workbook.parent, request.filename, request.sheet)
+                return _publish_workbook(output, workbook, self.outbox)
 
     def _edit_workbook(
         self,
@@ -897,13 +1094,13 @@ class GuildExcelFlow:
     ) -> Path:
         group_key = hashlib.sha256(command.chatroom_id.encode("utf-8")).hexdigest()
         workbook = self.workbooks / group_key / request.filename
-        if not workbook.is_file():
-            raise GuildExcelError(f"未找到文件「{request.filename}」，请先生成 Excel 或检查文件名。")
-        with TemporaryDirectory(prefix="guild-excel-edit-") as directory:
+        with TemporaryDirectory(prefix="guild-excel-edit-") as directory, _workbook_lock(workbook):
+            if not workbook.is_file():
+                raise GuildExcelError(f"未找到文件「{request.filename}」，请先生成 Excel 或检查文件名。")
             staged = Path(directory) / request.filename
             shutil.copyfile(workbook, staged)
             actual_sheet, matched_name, old_display, new_display = edit_workbook_file(staged, request)
-            delivery_file = self._publish_workbook(staged, workbook, request.filename)
+            delivery_file = _publish_workbook(staged, workbook, self.outbox)
         field_label = "战力" if request.field == "power" else "魔物得分"
         detail = f"已将「{matched_name}」的{field_label}从 {old_display} 改为 {new_display}"
         edit_box.append((actual_sheet, detail))
@@ -937,7 +1134,11 @@ class GuildExcelFlow:
         dates = summary.get("dates") or []
         inputs = summary.get("inputs") or []
         sheets = summary.get("sheets") or {}
-        team_parts = [f"{t} {sheets[t]['members']}人" for t in ("一队", "二队", "三队") if t in sheets]
+        team_parts = [
+            f"{name} {info['members']}人"
+            for name, info in sheets.items()
+            if isinstance(info, dict) and "members" in info
+        ]
         date_text = "、".join(dates) if dates else "无日期"
         detail = f"已汇总 {len(inputs)} 份文件（{date_text}）：{'，'.join(team_parts)}。"
         merge_box.append((request.filename, detail))
