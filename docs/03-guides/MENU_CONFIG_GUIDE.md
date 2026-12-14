@@ -134,7 +134,7 @@
 
 网络登录命令固定使用 `--http` 直连真实线上接口，所有回复均脱敏（不输出 `AccessToken`）。
 
-账号续登和短信登录成功后，Bot 都会调用 `game-login --account <phone> --http`，在业务菜单之前回复角色昵称、等级、公会、战力和当前／最大体力。角色信息暂时取不到时仍可进入业务菜单。若游戏服要求重新验证手机号，Bot 提示重新登录并结束当前会话。
+本地命中缓存凭证时直接调用 `game-login --account <phone> --http`（与 `EnforceCli` 一站式 `login` 策略一致，不再额外请求账号服 `login-token`）；若游戏服返回鉴权失效（`requiresPhoneReauth: true` 或退出码 `2`，CLI 已自动清空失效 Token），会自动转入短信验证码登录流程；若因网络、维护等非鉴权原因失败，则保留本地凭证并报错结束，不触发发短信。短信登录成功后同样调用 `game-login` 在业务菜单前展示角色昵称、等级、公会、战力和当前／最大体力（若此时暂时拉不到角色信息仍可进入业务菜单）。
 
 业务菜单第 2 项「刷图」接收「关卡编号 次数」，例如 `69 2`。只填 `69` 时省略 `--runs`，由 CLI 按当前体力除以 5 向下取整。Bot 用 `battle-chapters` 验证关卡后，在后台执行 `batch-combat --account <phone> --http --chapter <id>`，并将完成次数和剩余体力回报到发起会话的聊天。
 
@@ -144,8 +144,8 @@
 
 | `handler` 名称 | 读取的 `state` | 调用的 `EnforceCli` 命令 | 可能的 `outcome` 返回值 | 写入 `state` / 行为说明 |
 | --- | --- | --- | --- | --- |
-| `account.check_status` | `phone` | `status --phone <phone>` | `has_token`：本地已有缓存 Token<br>`need_sms`：无缓存或需手机验证<br>`error`：CLI 缺失或执行异常 | 纯本地只读检查；`error` 时附带错误提示 |
-| `account.login_token` | `phone` | `login-token --account <phone> --http` | `logged_in`：本地凭证续登成功<br>`need_sms`：Token 已过期/失效（CLI 已自动清空本地 Token）<br>`error`：其他续登失败 | `logged_in` 时写入 `uid`、`nick_name`、`display_name` 并回复含昵称的成功文案，可跳转至业务菜单 |
+| `account.check_status` | `phone` | `status --phone <phone>` | `has_token`：本地已有缓存 Token<br>`need_sms`：无缓存或需手机验证<br>`error`：CLI 缺失或执行异常 | 纯本地只读检查；`has_token` 时提取缓存账号昵称/UID（不含 Token）；`error` 时附带错误提示 |
+| `account.login_token` | `phone` | `game-login --account <phone> --http` | `logged_in`：本地凭证直连游戏服成功<br>`need_sms`：游戏服鉴权失效（`requiresPhoneReauth: true` 或退出码 `2`，CLI 已清空本地 Token），自动回退短信登录<br>`error`：账号正在刷图或网络/维护等非鉴权失败（保留本地凭证，不发短信） | `logged_in` 时写入 `uid`、`nick_name`、`display_name`、`role_name` 并回复角色资料，可跳转至业务菜单 |
 | `account.send_sms` | `phone` | `send-sms --phone <phone> --http` | `sent`：短信发送成功<br>`rate_limited`：错误码 `20021` 次数超限<br>`error`：其他发送失败 | `rate_limited` / `error` 时附带提示文案 |
 | `account.login_phone` | `phone`、`captcha` | `login-phone --phone <phone> --captcha <captcha> --http` | `logged_in`：登录成功且已实名<br>`need_realname`：返回 `requiresRealName: true`（不提供实名服务，直接告知并结束）<br>`captcha_invalid`：错误码 `20022` 验证码无效/过期<br>`rate_limited`：错误码 `20021` 次数超限<br>`error`：其他登录失败 | `logged_in` 时写入 `uid`、`nick_name`、`display_name` 并回复含昵称的成功文案；`captcha_invalid` 可在 `on_return` 配回 `input_captcha` 重输 |
 | `game.guild_report` | `phone` | `guild-report --account <phone> --http` | `ok`：成功写入 `mm-dd.xlsx`（工作表名为工会名）并按群 Excel 策略回发<br>`need_reauth`：退出码 `2` 或 `requiresPhoneReauth: true`<br>`empty`：返回数据为空<br>`error`：未加入公会（`code=455`）、接口失败或发文件失败 | 与 `GuildExcelFlow` 共享 `data/guild_excel/workbooks/` 目录；战力按 `m`、魔物得分按 `m/b/t` 格式化，同名工会表覆盖更新，支持 `guild_excel_min_sheets` / `guild_excel_target_chat` |
@@ -168,11 +168,11 @@ flowchart TD
     M -->|"1 / 账号登录 / 登录"| P["input: input_phone (state.phone)"]
     M -->|"2 / 说明 / 帮助"| H["reply: reply_help -> 结束"]
     P --> S["command: account.check_status"]
-    S -->|has_token| LT["command: account.login_token (--http)"]
+    S -->|has_token| LT["command: account.login_token (直连 game-login --http)"]
     S -->|need_sms| SMS["command: account.send_sms (--http)"]
     LT -->|logged_in| BM["回复登录结果与游戏角色资料 -> menu: business_menu"]
     LT -->|need_sms| SMS
-    LT -->|error| END2["回复失败原因 -> 结束"]
+    LT -->|error| END2["保留本地凭证并回复失败原因 -> 结束"]
     SMS -->|sent| C["input: input_captcha (state.captcha)"]
     SMS -->|rate_limited / error| END3["回复失败原因 -> 结束"]
     C --> LP["command: account.login_phone (--http)"]

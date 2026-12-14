@@ -99,10 +99,16 @@ ACCOUNT_LOGIN_CONFIG = {
 
 
 class FakeCli:
-    def __init__(self, responses: list[EnforceCliResult], *, game_response: EnforceCliResult | None = None):
+    def __init__(
+        self,
+        responses: list[EnforceCliResult],
+        *,
+        game_response: EnforceCliResult | None = None,
+        game_responses: list[EnforceCliResult] | None = None,
+    ):
         self.responses = list(responses)
         self.calls: list[list[str]] = []
-        self.game_response = game_response or EnforceCliResult(0, {
+        default_game = EnforceCliResult(0, {
             "ok": True,
             "gameSession": {
                 "NickName": "角色弓手", "Level": 45, "GuildName": "休闲养老院",
@@ -110,6 +116,8 @@ class FakeCli:
                 "GameAccessToken": "SECRET_GAME_TOKEN",
             },
         }, "", "")
+        self.game_response = game_response or default_game
+        self.game_responses = list(game_responses) if game_responses is not None else None
 
     def run(self, args: list[str]) -> EnforceCliResult:
         self.calls.append(list(args))
@@ -129,6 +137,8 @@ class FakeCli:
 
     def game_login(self, account: str) -> EnforceCliResult:
         self.calls.append(["game-login", "--account", account, "--http"])
+        if self.game_responses:
+            return self.game_responses.pop(0)
         return self.game_response
 
     def guild_report(self, account: str) -> EnforceCliResult:
@@ -162,12 +172,13 @@ def make_flow(tmp_path: Path, cli: FakeCli):
 
 def test_account_login_uses_cached_token_when_valid(tmp_path):
     cli = FakeCli([
-        EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
         EnforceCliResult(
             0,
             {
-                "ok": True,
-                "account": {"NickName": "阿弓", "Uid": "u_1", "AccessToken": "SECRET_TOKEN"},
+                "found": True,
+                "loggedIn": True,
+                "requiresPhoneVerification": False,
+                "session": {"Account": {"NickName": "阿弓", "Uid": "u_1", "AccessToken": "SECRET_TOKEN"}},
             },
             "",
             "",
@@ -181,7 +192,6 @@ def test_account_login_uses_cached_token_when_valid(tmp_path):
 
     assert cli.calls == [
         ["status", "--phone", "13800138000"],
-        ["login-token", "--account", "13800138000", "--http"],
         ["game-login", "--account", "13800138000", "--http"],
     ]
     assert "阿弓" in sent[-1]
@@ -196,22 +206,26 @@ def test_account_login_uses_cached_token_when_valid(tmp_path):
 
 
 def test_account_login_expired_token_falls_back_to_sms_and_succeeds(tmp_path):
-    cli = FakeCli([
-        EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
-        EnforceCliResult(2, {"ok": False, "code": 20008, "requiresPhoneVerification": True}, "", ""),
-        EnforceCliResult(0, {"ok": True, "code": 0, "remaining": 60}, "", ""),
-        EnforceCliResult(
-            0,
-            {
-                "ok": True,
-                "state": "LoggedIn",
-                "requiresRealName": False,
-                "account": {"NickName": "新弓手", "Uid": "u_2", "AccessToken": "SECRET_TOK_2"},
-            },
-            "",
-            "",
-        ),
-    ])
+    cli = FakeCli(
+        [
+            EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
+            EnforceCliResult(0, {"ok": True, "code": 0, "remaining": 60}, "", ""),
+            EnforceCliResult(
+                0,
+                {
+                    "ok": True,
+                    "state": "LoggedIn",
+                    "requiresRealName": False,
+                    "account": {"NickName": "新弓手", "Uid": "u_2", "AccessToken": "SECRET_TOK_2"},
+                },
+                "",
+                "",
+            ),
+        ],
+        game_responses=[
+            EnforceCliResult(1, {"ok": False, "code": 104, "requiresPhoneReauth": True}, "", ""),
+        ],
+    )
     flow, sent = make_flow(tmp_path, cli)
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
@@ -229,11 +243,41 @@ def test_account_login_expired_token_falls_back_to_sms_and_succeeds(tmp_path):
     assert "登录成功" in sent[-1]
     assert "SECRET_TOK_2" not in sent[-1]
     assert "角色昵称：角色弓手" in sent[-1]
-    assert cli.calls[-3:] == [
+    assert cli.calls == [
+        ["status", "--phone", "13800138000"],
+        ["game-login", "--account", "13800138000", "--http"],
         ["send-sms", "--phone", "13800138000", "--http"],
         ["login-phone", "--phone", "13800138000", "--captcha", "654321", "--http"],
         ["game-login", "--account", "13800138000", "--http"],
     ]
+    assert not flow._sessions
+
+
+def test_cached_game_login_non_auth_error_keeps_token_and_skips_sms(tmp_path):
+    cli = FakeCli(
+        [
+            EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
+        ],
+        game_response=EnforceCliResult(
+            1,
+            {"ok": False, "code": 101, "requiresPhoneReauth": False, "error": "raw maintenance detail"},
+            "",
+            "",
+        ),
+    )
+    flow, sent = make_flow(tmp_path, cli)
+
+    assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
+    assert flow.handle("测试群", [make_msg(2, "1")]) is True
+    assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
+
+    assert cli.calls == [
+        ["status", "--phone", "13800138000"],
+        ["game-login", "--account", "13800138000", "--http"],
+    ]
+    assert "已保留本地凭证" in sent[-1]
+    assert "101" in sent[-1]
+    assert "raw maintenance detail" not in sent[-1]
     assert not flow._sessions
 
 
@@ -466,10 +510,14 @@ def _make_example_flow(cli: FakeCli, tmp_path: Path, *, group_config=None, now_d
 
 def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(tmp_path):
     cli = FakeCli([
-        EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
         EnforceCliResult(
             0,
-            {"ok": True, "account": {"NickName": "星火弓手", "Uid": "u_9", "AccessToken": "SECRET_TOK"}},
+            {
+                "found": True,
+                "loggedIn": True,
+                "requiresPhoneVerification": False,
+                "session": {"Account": {"NickName": "星火弓手", "Uid": "u_9", "AccessToken": "SECRET_TOK"}},
+            },
             "",
             "",
         ),
@@ -557,8 +605,17 @@ def test_guild_report_merges_multiple_guilds_into_same_day_workbook_with_min_she
     gcfg = GroupConfig(gcfg_path)
     cli = FakeCli([
         # 第一轮：一队
-        EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
-        EnforceCliResult(0, {"ok": True, "account": {"NickName": "队长A", "Uid": "u_1"}}, "", ""),
+        EnforceCliResult(
+            0,
+            {
+                "found": True,
+                "loggedIn": True,
+                "requiresPhoneVerification": False,
+                "session": {"Account": {"NickName": "队长A", "Uid": "u_1"}},
+            },
+            "",
+            "",
+        ),
         EnforceCliResult(
             0,
             {
@@ -571,8 +628,17 @@ def test_guild_report_merges_multiple_guilds_into_same_day_workbook_with_min_she
             "",
         ),
         # 第二轮：二队
-        EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
-        EnforceCliResult(0, {"ok": True, "account": {"NickName": "队长B", "Uid": "u_2"}}, "", ""),
+        EnforceCliResult(
+            0,
+            {
+                "found": True,
+                "loggedIn": True,
+                "requiresPhoneVerification": False,
+                "session": {"Account": {"NickName": "队长B", "Uid": "u_2"}},
+            },
+            "",
+            "",
+        ),
         EnforceCliResult(
             0,
             {
@@ -612,7 +678,6 @@ def test_guild_report_merges_multiple_guilds_into_same_day_workbook_with_min_she
 def test_business_menu_vip_placeholder_returns_to_menu_then_can_exit(tmp_path):
     cli = FakeCli([
         EnforceCliResult(0, {"loggedIn": True}, "", ""),
-        EnforceCliResult(0, {"ok": True}, "", ""),
     ])
     flow, sent, sent_files = _make_example_flow(cli, tmp_path)
     assert flow.handle("测试群", [
@@ -636,7 +701,6 @@ def test_business_menu_vip_placeholder_returns_to_menu_then_can_exit(tmp_path):
 def test_game_menu_farms_only_a_six_minute_chapter_and_reports_result(tmp_path, selection, runs_args):
     cli = FakeCli([
         EnforceCliResult(0, {"loggedIn": True}, "", ""),
-        EnforceCliResult(0, {"ok": True}, "", ""),
         EnforceCliResult(0, {"chapters": [{"id": 69}, {"id": 129}]}, "", ""),
         EnforceCliResult(0, {"chapters": [{"id": 69}, {"id": 129}]}, "", ""),
         EnforceCliResult(0, {
@@ -672,12 +736,13 @@ def test_game_menu_farms_only_a_six_minute_chapter_and_reports_result(tmp_path, 
 
 def test_game_profile_fetch_error_reports_unavailable_and_opens_business_menu(tmp_path):
     cli = FakeCli([
-        EnforceCliResult(0, {"loggedIn": True}, "", ""),
-        EnforceCliResult(0, {"ok": True}, "", ""),
+        EnforceCliResult(2, {"found": False, "loggedIn": False, "requiresPhoneVerification": True}, "", ""),
+        EnforceCliResult(0, {"ok": True, "code": 0}, "", ""),
+        EnforceCliResult(0, {"ok": True, "state": "LoggedIn", "requiresRealName": False}, "", ""),
     ], game_response=EnforceCliResult(-1, {"ok": False, "error": "raw error"}, "", ""))
     flow, sent, _ = _make_example_flow(cli, tmp_path)
     assert flow.handle("测试群", [
-        make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"),
+        make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"), make_msg(4, "123456"),
     ])
     assert "暂未获取到游戏角色信息" in sent[-2]
     assert "raw error" not in sent[-2]
@@ -686,12 +751,13 @@ def test_game_profile_fetch_error_reports_unavailable_and_opens_business_menu(tm
 
 def test_game_profile_reauth_ends_session_before_opening_business_menu(tmp_path):
     cli = FakeCli([
-        EnforceCliResult(0, {"loggedIn": True}, "", ""),
-        EnforceCliResult(0, {"ok": True}, "", ""),
+        EnforceCliResult(2, {"found": False, "loggedIn": False, "requiresPhoneVerification": True}, "", ""),
+        EnforceCliResult(0, {"ok": True, "code": 0}, "", ""),
+        EnforceCliResult(0, {"ok": True, "state": "LoggedIn", "requiresRealName": False}, "", ""),
     ], game_response=EnforceCliResult(1, {"ok": False, "requiresPhoneReauth": True}, "", ""))
     flow, sent, _ = _make_example_flow(cli, tmp_path)
     assert flow.handle("测试群", [
-        make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"),
+        make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"), make_msg(4, "123456"),
     ])
     assert "凭证已失效" in sent[-1]
     assert not flow._sessions
@@ -718,8 +784,17 @@ def test_guild_report_error_and_empty_responses_give_clear_error_reply(tmp_path)
     ]
     for idx, (cli_res, expected_substr) in enumerate(cases):
         cli = FakeCli([
-            EnforceCliResult(0, {"found": True, "loggedIn": True, "requiresPhoneVerification": False}, "", ""),
-            EnforceCliResult(0, {"ok": True, "account": {"NickName": "阿弓", "Uid": "u_1"}}, "", ""),
+            EnforceCliResult(
+                0,
+                {
+                    "found": True,
+                    "loggedIn": True,
+                    "requiresPhoneVerification": False,
+                    "session": {"Account": {"NickName": "阿弓", "Uid": "u_1"}},
+                },
+                "",
+                "",
+            ),
             cli_res,
         ])
         flow, sent, sent_files = _make_example_flow(cli, tmp_path / f"case_{idx}")

@@ -264,15 +264,14 @@ def register_account_handlers(
     cli = client or EnforceCliClient()
     excel_outbox = Path(outbox) if outbox is not None else _OUTBOX
 
-    def finish_login(phone: str, payload: dict[str, Any], *, cached: bool = False) -> CommandResult:
-        game = cli.game_login(phone)
-        if game.returncode == 2 or game.payload.get("requiresPhoneReauth") is True:
-            return CommandResult(
-                outcome="need_reauth",
-                reply="游戏登录凭证已失效，请重新发送「游戏服务」进行手机验证码登录。",
-            )
-
-        nick, uid = _safe_account_info(payload)
+    def _build_logged_in_result(
+        phone: str,
+        nick: str,
+        uid: str,
+        game: EnforceCliResult,
+        *,
+        cached: bool = False,
+    ) -> CommandResult:
         display = f"{nick}（{phone}）" if nick else phone
         status = "登录成功（本地凭证有效）。" if cached else "登录成功！"
         profile = game.payload.get("gameSession")
@@ -293,8 +292,23 @@ def register_account_handlers(
         return CommandResult(
             outcome="logged_in",
             reply=f"账号 {display} {status}\n{details}",
-            data={"uid": uid, "nick_name": nick, "display_name": nick or phone, "role_name": role_name},
+            data={
+                "uid": uid,
+                "nick_name": nick,
+                "display_name": nick or role_name or phone,
+                "role_name": role_name,
+            },
         )
+
+    def finish_login(phone: str, payload: dict[str, Any], *, cached: bool = False) -> CommandResult:
+        game = cli.game_login(phone)
+        if game.returncode == 2 or game.payload.get("requiresPhoneReauth") is True:
+            return CommandResult(
+                outcome="need_reauth",
+                reply="游戏登录凭证已失效，请重新发送「游戏服务」进行手机验证码登录。",
+            )
+        nick, uid = _safe_account_info(payload)
+        return _build_logged_in_result(phone, nick, uid, game, cached=cached)
 
     def check_status(ctx: MenuContext) -> CommandResult:
         phone = str(ctx.state.get("phone", "")).strip()
@@ -303,7 +317,11 @@ def register_account_handlers(
         res = cli.status(phone)
         payload = res.payload
         if res.returncode == 0 and payload.get("loggedIn") is True and not payload.get("requiresPhoneVerification"):
-            return CommandResult(outcome="has_token")
+            nick, uid = _safe_account_info(payload)
+            return CommandResult(
+                outcome="has_token",
+                data={"cached_nick_name": nick, "cached_uid": uid},
+            )
         if res.returncode == 2 or payload.get("requiresPhoneVerification") or payload.get("loggedIn") is False:
             return CommandResult(outcome="need_sms")
         err = payload.get("error") or f"退出码 {res.returncode}"
@@ -311,14 +329,30 @@ def register_account_handlers(
 
     def login_token(ctx: MenuContext) -> CommandResult:
         phone = str(ctx.state.get("phone", "")).strip()
-        res = cli.login_token(phone)
-        payload = res.payload
-        if res.returncode == 0 and payload.get("ok") is not False:
-            return finish_login(phone, payload, cached=True)
-        if res.returncode == 2 and payload.get("requiresPhoneVerification") is True:
+        if not phone:
+            return CommandResult(outcome="error", reply="缺少手机号，本次会话已结束。")
+        # 与 EnforceCli 一站式 login 对齐：命中本地缓存时跳过账号服 login-token，
+        # 直接走游戏登录 10101；仅鉴权失效（requiresPhoneReauth / 退出码 2）才回退短信登录，
+        # 网络或维护等非鉴权错误保留本地凭证并直接报错，不触发发短信。
+        game = cli.game_login(phone)
+        payload = game.payload
+        if payload.get("errorCode") == "ACCOUNT_BUSY":
+            return CommandResult(
+                outcome="error",
+                reply="这个游戏账号正在刷图，请等待当前任务结束。",
+            )
+        if game.returncode == 2 or payload.get("requiresPhoneReauth") is True:
             return CommandResult(outcome="need_sms")
-        err = payload.get("error") or f"错误码 {payload.get('code', res.returncode)}"
-        return CommandResult(outcome="error", reply=f"账号续登失败：{err}，本次会话已结束。")
+        if game.returncode != 0 or payload.get("ok") is not True:
+            code = payload.get("code")
+            detail = f"（错误码 {code}）" if type(code) is int and code != 0 else ""
+            return CommandResult(
+                outcome="error",
+                reply=f"账号续登失败{detail}，已保留本地凭证，请稍后再试。",
+            )
+        cached_nick = str(ctx.state.get("cached_nick_name", "")).strip()
+        cached_uid = str(ctx.state.get("cached_uid", "")).strip()
+        return _build_logged_in_result(phone, cached_nick, cached_uid, game, cached=True)
 
     def send_sms(ctx: MenuContext) -> CommandResult:
         phone = str(ctx.state.get("phone", "")).strip()
