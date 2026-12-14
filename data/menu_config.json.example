@@ -9,32 +9,9 @@
     "busy_reply": "当前有正在进行的会话，请等待当前会话结束或回复「退出」后再试。"
   },
   "triggers": {
-    "游戏服务": "game_service_menu"
+    "游戏服务": "input_phone"
   },
   "nodes": {
-    "game_service_menu": {
-      "type": "menu",
-      "title": "【游戏服务】请回复序号或名称选择：",
-      "footer": "回复「退出」或「0」结束菜单。",
-      "items": [
-        {
-          "key": "1",
-          "aliases": ["账号登录", "登录"],
-          "label": "账号登录",
-          "next": "input_phone"
-        },
-        {
-          "key": "2",
-          "aliases": ["说明", "帮助"],
-          "label": "使用说明",
-          "next": "reply_help"
-        }
-      ]
-    },
-    "reply_help": {
-      "type": "reply",
-      "text": "【游戏服务说明】\n1. 发送「游戏服务」打开菜单，按提示回复序号或名称。\n2. 账号登录仅支持手机号验证码登录，暂不提供实名认证服务。\n3. 会话期间可随时回复「返回」或「退出」结束。"
-    },
     "input_phone": {
       "type": "input",
       "prompt": "请输入要登录的 11 位手机号（回复「退出」可取消）：",

@@ -164,6 +164,35 @@ def test_vision_send_snapshot_counts_own_text_in_the_expected_chat(monkeypatch):
     extractor.extract.assert_called_once_with(layout)
 
 
+def test_visible_send_snapshot_tolerates_ocr_punctuation_and_minor_typos(monkeypatch):
+    bot = bot_stub("tracememo")
+    layout = SimpleNamespace(chat_name="人格测试（3）")
+    bot.perception.capture = Mock()
+    bot.perception.ocr = Mock()
+    bot.perception.layout = Mock()
+    bot.perception.layout.parse.return_value = layout
+    extractor = Mock()
+    extractor.extract.return_value = [
+        ChatMessage(
+            "@李桑 [游戏服务]请回复序号或名称选择:\n1. 账号登录\n2. 使用说明\n回复「退出」或「O」结束菜单.",
+            "自己", SenderType.SELF, "人格测试",
+        ),
+        ChatMessage("@李桑 已退出菜单.", "自己", SenderType.SELF, "人格测试"),
+        ChatMessage(
+            "@李桑 请输入要登录的 11 位手机号（回复「退出」可取消）：",
+            "自己", SenderType.SELF, "人格测试",
+        ),
+    ]
+    monkeypatch.setattr("src.message.extractor.MessageExtractor", Mock(return_value=extractor))
+
+    menu_text = "@李桑 【游戏服务】请回复序号或名称选择：\n1. 账号登录\n2. 使用说明\n回复「退出」或「0」结束菜单。"
+    assert bot._visible_outgoing_text_snapshot("人格测试", menu_text) == Counter({"visible": 1})
+    assert bot._visible_outgoing_text_snapshot("人格测试", "@李桑 已退出菜单。") == Counter({"visible": 1})
+    assert bot._visible_outgoing_text_snapshot(
+        "人格测试", "@李桑 当前有正在进行的会话，请等待当前会话结束或回复「退出」后再试。"
+    ) == Counter()
+
+
 def test_source_factory_selects_only_requested_receiver(monkeypatch):
     tm_factory, vision_factory = Mock(), Mock()
     monkeypatch.setattr("src.perception.tracememo_pipeline.TraceMemoPipeline", tm_factory)

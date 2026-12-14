@@ -39,16 +39,8 @@ ACCOUNT_LOGIN_CONFIG = {
         "exit_reply": "已退出菜单。",
         "busy_reply": "当前有正在进行的会话，请等待当前会话结束或回复「退出」后再试。",
     },
-    "triggers": {"游戏服务": "game_service_menu"},
+    "triggers": {"游戏服务": "input_phone"},
     "nodes": {
-        "game_service_menu": {
-            "type": "menu",
-            "title": "【游戏服务】请回复序号或名称选择：",
-            "footer": "回复「退出」或「0」结束菜单。",
-            "items": [
-                {"key": "1", "aliases": ["账号登录", "登录"], "label": "账号登录", "next": "input_phone"},
-            ],
-        },
         "input_phone": {
             "type": "input",
             "prompt": "请输入要登录的 11 位手机号（回复「退出」可取消）：",
@@ -187,8 +179,8 @@ def test_account_login_uses_cached_token_when_valid(tmp_path):
     flow, sent = make_flow(tmp_path, cli)
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-    assert flow.handle("测试群", [make_msg(2, "1")]) is True
-    assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
+    assert "11 位手机号" in sent[-1]
+    assert flow.handle("测试群", [make_msg(2, "13800138000")]) is True
 
     assert cli.calls == [
         ["status", "--phone", "13800138000"],
@@ -229,16 +221,15 @@ def test_account_login_expired_token_falls_back_to_sms_and_succeeds(tmp_path):
     flow, sent = make_flow(tmp_path, cli)
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-    assert flow.handle("测试群", [make_msg(2, "1")]) is True
-    assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
+    assert flow.handle("测试群", [make_msg(2, "13800138000")]) is True
     assert "验证码已发送至 13800138000" in sent[-1]
 
     # 等待验证码期间，别人触发新会话被拒绝
-    assert flow.handle("测试群", [make_msg(4, "游戏服务", sender="乙", wxid="wx_b")]) is True
+    assert flow.handle("测试群", [make_msg(3, "游戏服务", sender="乙", wxid="wx_b")]) is True
     assert "正在进行的会话" in sent[-1]
 
     # 甲输入验证码完成登录
-    assert flow.handle("测试群", [make_msg(5, "654321")]) is True
+    assert flow.handle("测试群", [make_msg(4, "654321")]) is True
     assert "新弓手" in sent[-1]
     assert "登录成功" in sent[-1]
     assert "SECRET_TOK_2" not in sent[-1]
@@ -268,8 +259,7 @@ def test_cached_game_login_non_auth_error_keeps_token_and_skips_sms(tmp_path):
     flow, sent = make_flow(tmp_path, cli)
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-    assert flow.handle("测试群", [make_msg(2, "1")]) is True
-    assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
+    assert flow.handle("测试群", [make_msg(2, "13800138000")]) is True
 
     assert cli.calls == [
         ["status", "--phone", "13800138000"],
@@ -300,16 +290,15 @@ def test_account_login_requires_realname_ends_session_without_service(tmp_path):
     flow, sent = make_flow(tmp_path, cli)
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-    assert flow.handle("测试群", [make_msg(2, "1")]) is True
-    assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
-    assert flow.handle("测试群", [make_msg(4, "123456")]) is True
+    assert flow.handle("测试群", [make_msg(2, "13800138000")]) is True
+    assert flow.handle("测试群", [make_msg(3, "123456")]) is True
 
     assert "实名认证" in sent[-1]
     assert "暂不提供" in sent[-1]
     assert all(call[0] != "game-login" for call in cli.calls)
     # 会话必须已结束，可以开启新会话
     assert not flow._sessions
-    assert flow.handle("测试群", [make_msg(5, "游戏服务")]) is True
+    assert flow.handle("测试群", [make_msg(4, "游戏服务")]) is True
 
 
 def test_account_login_invalid_captcha_allows_retry(tmp_path):
@@ -327,13 +316,12 @@ def test_account_login_invalid_captcha_allows_retry(tmp_path):
     flow, sent = make_flow(tmp_path, cli)
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-    assert flow.handle("测试群", [make_msg(2, "1")]) is True
-    assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
-    assert flow.handle("测试群", [make_msg(4, "000000")]) is True
+    assert flow.handle("测试群", [make_msg(2, "13800138000")]) is True
+    assert flow.handle("测试群", [make_msg(3, "000000")]) is True
     assert any("验证码无效或已过期" in t for t in sent[-2:])
     assert flow._sessions
 
-    assert flow.handle("测试群", [make_msg(5, "123456")]) is True
+    assert flow.handle("测试群", [make_msg(4, "123456")]) is True
     assert "重输成功" in sent[-1]
     assert not flow._sessions
 
@@ -478,8 +466,9 @@ def test_menu_config_example_loads_and_matches_game_service():
     assert example_path.exists()
     cfg = MenuConfig(example_path).snapshot()
     assert cfg is not None
-    assert cfg.triggers.get("游戏服务") == "game_service_menu"
-    assert "game_service_menu" in cfg.nodes
+    assert cfg.triggers.get("游戏服务") == "input_phone"
+    assert "input_phone" in cfg.nodes
+    assert "game_service_menu" not in cfg.nodes
     assert "business_menu" in cfg.nodes
     assert "cmd_guild_report" in cfg.nodes
     assert cfg.nodes["cmd_account_login_token"]["on_return"]["logged_in"] == "business_menu"
@@ -547,8 +536,7 @@ def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(t
     flow, sent, sent_files = _make_example_flow(cli, tmp_path, now_dt=datetime(2026, 12, 2, 23, 15))
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-    assert flow.handle("测试群", [make_msg(2, "1")]) is True
-    assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
+    assert flow.handle("测试群", [make_msg(2, "13800138000")]) is True
 
     # 登录成功回复（含昵称、不含 Token）之后紧跟业务菜单
     assert "星火弓手" in sent[-2]
@@ -561,7 +549,7 @@ def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(t
     assert flow._sessions
 
     # 选择 1：调用 guild-report 写入 12-02.xlsx 并回发
-    assert flow.handle("测试群", [make_msg(4, "1")]) is True
+    assert flow.handle("测试群", [make_msg(3, "1")]) is True
     assert cli.calls[-1] == ["guild-report", "--account", "13800138000", "--http"]
     assert "12-02.xlsx" in sent[-1]
     assert "星火骑士团" in sent[-1]
@@ -657,9 +645,8 @@ def test_guild_report_merges_multiple_guilds_into_same_day_workbook_with_min_she
 
     for base_id, phone in ((1, "13800138001"), (10, "13800138002")):
         assert flow.handle("管理群", [make_msg(base_id, "游戏服务")]) is True
-        assert flow.handle("管理群", [make_msg(base_id + 1, "1")]) is True
-        assert flow.handle("管理群", [make_msg(base_id + 2, phone)]) is True
-        assert flow.handle("管理群", [make_msg(base_id + 3, "1")]) is True
+        assert flow.handle("管理群", [make_msg(base_id + 1, phone)]) is True
+        assert flow.handle("管理群", [make_msg(base_id + 2, "1")]) is True
 
     # 第一轮未达 min_sheets=2 不外发，第二轮凑齐后发往「公会大群」
     assert any("当前进度 1/2" in msg for msg in sent)
@@ -681,18 +668,18 @@ def test_business_menu_vip_placeholder_returns_to_menu_then_can_exit(tmp_path):
     ])
     flow, sent, sent_files = _make_example_flow(cli, tmp_path)
     assert flow.handle("测试群", [
-        make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"),
+        make_msg(1, "游戏服务"), make_msg(2, "13800138000"),
     ])
     menu = sent[-1]
     assert menu.index("2. 刷图") < menu.index("3. 清理每日任务(VIP)-未开发") < menu.index("4. 结束会话")
     login_calls = cli.calls.copy()
-    assert flow.handle("测试群", [make_msg(4, "3")])
+    assert flow.handle("测试群", [make_msg(3, "3")])
     assert "暂未开放" in sent[-2]
     assert sent[-1] == menu
     assert flow._sessions
     assert cli.calls == login_calls
     assert not sent_files
-    assert flow.handle("测试群", [make_msg(5, "4")])
+    assert flow.handle("测试群", [make_msg(4, "4")])
     assert "已结束本次会话" in sent[-1]
     assert not flow._sessions
 
@@ -709,20 +696,20 @@ def test_game_menu_farms_only_a_six_minute_chapter_and_reports_result(tmp_path, 
     ])
     flow, sent, _ = _make_example_flow(cli, tmp_path)
     assert flow.handle("测试群", [
-        make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"), make_msg(4, "2"),
+        make_msg(1, "游戏服务"), make_msg(2, "13800138000"), make_msg(3, "2"),
     ])
     assert "不填次数" in sent[-1] and "清空体力" in sent[-1]
-    assert flow.handle("测试群", [make_msg(5, "69 0")])
+    assert flow.handle("测试群", [make_msg(4, "69 0")])
     assert "正整数" in sent[-1]
-    assert flow.handle("测试群", [make_msg(6, "70")])
+    assert flow.handle("测试群", [make_msg(5, "70")])
     assert any("6 分钟关卡" in reply for reply in sent[-2:])
     assert not any(call[0] == "batch-combat" for call in cli.calls)
-    assert flow.handle("测试群", [make_msg(7, selection)])
+    assert flow.handle("测试群", [make_msg(6, selection)])
     assert "开始刷图" in sent[-1]
     assert sent[-1].startswith("@甲 角色「角色弓手」")
     next(iter(flow._pending_commands.values())).future.result(timeout=2)
     assert not flow.poll("别的群", "other@chatroom", allowed=True)
-    assert flow.handle("测试群", [make_msg(8, "游戏服务")])
+    assert flow.handle("测试群", [make_msg(7, "游戏服务")])
     assert "任务还未结束" in sent[-1]
     assert flow.poll("测试群", "room@chatroom", allowed=True)
     assert not flow.poll("测试群", "room@chatroom", allowed=True)
@@ -742,7 +729,7 @@ def test_game_profile_fetch_error_reports_unavailable_and_opens_business_menu(tm
     ], game_response=EnforceCliResult(-1, {"ok": False, "error": "raw error"}, "", ""))
     flow, sent, _ = _make_example_flow(cli, tmp_path)
     assert flow.handle("测试群", [
-        make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"), make_msg(4, "123456"),
+        make_msg(1, "游戏服务"), make_msg(2, "13800138000"), make_msg(3, "123456"),
     ])
     assert "暂未获取到游戏角色信息" in sent[-2]
     assert "raw error" not in sent[-2]
@@ -757,7 +744,7 @@ def test_game_profile_reauth_ends_session_before_opening_business_menu(tmp_path)
     ], game_response=EnforceCliResult(1, {"ok": False, "requiresPhoneReauth": True}, "", ""))
     flow, sent, _ = _make_example_flow(cli, tmp_path)
     assert flow.handle("测试群", [
-        make_msg(1, "游戏服务"), make_msg(2, "1"), make_msg(3, "13800138000"), make_msg(4, "123456"),
+        make_msg(1, "游戏服务"), make_msg(2, "13800138000"), make_msg(3, "123456"),
     ])
     assert "凭证已失效" in sent[-1]
     assert not flow._sessions
@@ -799,9 +786,8 @@ def test_guild_report_error_and_empty_responses_give_clear_error_reply(tmp_path)
         ])
         flow, sent, sent_files = _make_example_flow(cli, tmp_path / f"case_{idx}")
         assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-        assert flow.handle("测试群", [make_msg(2, "1")]) is True
-        assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
-        assert flow.handle("测试群", [make_msg(4, "1")]) is True
+        assert flow.handle("测试群", [make_msg(2, "13800138000")]) is True
+        assert flow.handle("测试群", [make_msg(3, "1")]) is True
         assert expected_substr in sent[-1]
         assert not sent_files
         assert not flow._sessions

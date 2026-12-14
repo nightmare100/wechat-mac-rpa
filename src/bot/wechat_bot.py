@@ -6,9 +6,11 @@ import os
 import random
 import re
 import time
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from threading import RLock
 from typing import Callable, Optional
@@ -66,6 +68,26 @@ class _PendingReplyText:
 class _GroupReplyRetry:
     pending: list[_PendingReplyText]
     delivered: dict[int, list[str]]
+
+
+def _visible_text_matches(expected: str, observed: str) -> bool:
+    exp_compact = "".join(expected.split())
+    obs_compact = "".join(observed.split())
+    if not exp_compact or not obs_compact:
+        return False
+    if exp_compact == obs_compact:
+        return True
+    exp_norm = re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", expected).lower())
+    obs_norm = re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", observed).lower())
+    if not exp_norm or not obs_norm:
+        return False
+    if exp_norm == obs_norm:
+        return True
+    if len(exp_norm) >= 8 and len(obs_norm) >= 8:
+        lo, hi = (len(exp_norm), len(obs_norm)) if len(exp_norm) <= len(obs_norm) else (len(obs_norm), len(exp_norm))
+        if lo / hi >= 0.80 and SequenceMatcher(None, exp_norm, obs_norm, autojunk=False).ratio() >= 0.85:
+            return True
+    return False
 
 
 def _raw_with_thinking(raw_response: str, thinking: str) -> str:
@@ -2238,10 +2260,9 @@ class WeChatBot:
         if not chat_name or _normalize_chat_name(layout.chat_name) != _normalize_chat_name(chat_name):
             raise RuntimeError("无法确认当前微信聊天")
         messages = MessageExtractor(layout_parser.profile).extract(layout)
-        expected = "".join(text.split())
         return Counter(
             "visible" for msg in messages if msg.sender_type == SenderType.SELF and msg.message_type == "text"
-            and "".join(msg.text.split()) == expected
+            and _visible_text_matches(text, msg.text)
         )
 
     def send_to_chat(self, chat_name: str, text: str, *, receipt: TextSendReceipt | None = None) -> ActionResult:

@@ -471,15 +471,10 @@ def test_default_menu_config_loads_and_triggers_game_service():
     )
 
     assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
-    assert "游戏服务" in sent[-1][1]
-    assert "账号登录" in sent[-1][1]
-
-    # 选择 1：进入账号登录手机号输入步骤
-    assert flow.handle("测试群", [make_msg(2, "1")]) is True
     assert "11 位手机号" in sent[-1][1]
 
     # 回复退出结束会话
-    assert flow.handle("测试群", [make_msg(3, "退出")]) is True
+    assert flow.handle("测试群", [make_msg(2, "退出")]) is True
     assert sent[-1][1] == "@甲 已退出菜单。"
 
 
@@ -647,6 +642,100 @@ def test_input_node_supports_back_and_exit(tmp_path):
     assert flow.handle("测试群", [make_msg(5, "退出")]) is True
     assert sent[-1][1] == "@甲 已取消"
     assert flow.handle("测试群", [make_msg(6, "13800138000")]) is False
+
+
+def test_awaiting_confirmation_advances_session_and_marks_replied_without_busy_loop(tmp_path):
+    reg = MenuHandlerRegistry()
+    received: list[str] = []
+
+    @reg.command("demo.echo_phone")
+    def echo_phone(ctx: MenuContext):
+        phone = ctx.state.get("phone", "")
+        received.append(phone)
+        return CommandResult(outcome="ok", reply=f"收到手机号:{phone}")
+
+    cfg_path = tmp_path / "menu_config.json"
+    cfg_path.write_text(json.dumps({
+        "triggers": {"游戏服务": "root"},
+        "nodes": {
+            "root": {"type": "menu", "title": "主菜单", "items": [{"key": "1", "label": "登录", "next": "ask_phone"}]},
+            "ask_phone": {
+                "type": "input",
+                "prompt": "请输入11位手机号：",
+                "field": "phone",
+                "pattern": "^1\\d{10}$",
+                "next": "cmd_echo",
+            },
+            "cmd_echo": {"type": "command", "handler": "demo.echo_phone"},
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+
+    sent: list[str] = []
+    marked: list[int | None] = []
+
+    def send_text(chat: str, text: str) -> ActionResult:
+        sent.append(text)
+        return ActionResult(False, error="微信聊天记录尚未确认发出此消息", awaiting_confirmation=True)
+
+    flow = MenuFlow(
+        config=MenuConfig(cfg_path),
+        registry=reg,
+        send_text=send_text,
+        send_image=lambda c, p: ActionResult(success=True),
+        mark_replied=lambda c, m, r: marked.append(m.local_id),
+    )
+
+    assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
+    assert marked == [1]
+    assert flow.handle("测试群", [make_msg(2, "1")]) is True
+    assert marked == [1, 2]
+    assert all("正在进行的会话" not in text for text in sent)
+    assert flow.handle("测试群", [make_msg(3, "13800138000")]) is True
+    assert received == ["13800138000"]
+    assert marked == [1, 2, 3]
+    assert not flow._sessions
+
+
+def test_true_send_failure_rolls_back_session_instead_of_triggering_busy_reply(tmp_path):
+    cfg_path = tmp_path / "menu_config.json"
+    cfg_path.write_text(json.dumps({
+        "triggers": {"游戏服务": "root"},
+        "nodes": {
+            "root": {"type": "menu", "title": "主菜单", "items": [{"key": "1", "label": "登录", "next": "done"}]},
+            "done": {"type": "reply", "text": "完成"},
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+
+    sent: list[str] = []
+    marked: list[int | None] = []
+    fail_once = [True]
+
+    def send_text(chat: str, text: str) -> ActionResult:
+        sent.append(text)
+        if fail_once[0]:
+            fail_once[0] = False
+            return ActionResult(False, error="无法打开聊天", awaiting_confirmation=False)
+        return ActionResult(True)
+
+    flow = MenuFlow(
+        config=MenuConfig(cfg_path),
+        registry=MenuHandlerRegistry(),
+        send_text=send_text,
+        send_image=lambda c, p: ActionResult(success=True),
+        mark_replied=lambda c, m, r: marked.append(m.local_id),
+    )
+
+    # 首次真正发送失败：不 mark_replied，且回滚会话，不残留幽灵会话
+    msg1 = make_msg(1, "游戏服务")
+    assert flow.handle("测试群", [msg1]) is True
+    assert marked == []
+    assert not flow._sessions
+
+    # 下一轮重试同一条未读消息，正常打开菜单而不是报「正在进行的会话」
+    assert flow.handle("测试群", [msg1]) is True
+    assert marked == [1]
+    assert "主菜单" in sent[-1]
+    assert all("正在进行的会话" not in text for text in sent)
 
 
 

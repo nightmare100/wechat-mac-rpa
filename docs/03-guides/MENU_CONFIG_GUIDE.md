@@ -54,7 +54,7 @@
 
 ## 四、`triggers` 级字段
 
-- 结构：`{ "<触发词>": "<node_id>" }`，例如 `{"游戏服务": "game_service_menu"}`。
+- 结构：`{ "<触发词>": "<node_id>" }`，例如 `{"游戏服务": "input_phone"}`。
 - 匹配规则：收到他人文本消息时，去掉 `@Bot` 提及与首尾空白后**精确匹配**键名。
 - **并发会话**：按聊天 ID 和发送者微信 ID 区分会话，缺少 ID 时使用聊天名和发送者昵称。达到上限后，等现有会话结束、退出、超时，或后台任务结果已处理后释放名额。回复文本以 `@发起者昵称` 开头。
 
@@ -164,9 +164,7 @@
 
 ```mermaid
 flowchart TD
-    T["触发词: 游戏服务"] --> M["menu: game_service_menu"]
-    M -->|"1 / 账号登录 / 登录"| P["input: input_phone (state.phone)"]
-    M -->|"2 / 说明 / 帮助"| H["reply: reply_help -> 结束"]
+    T["触发词: 游戏服务"] --> P["input: input_phone (state.phone)"]
     P --> S["command: account.check_status"]
     S -->|has_token| LT["command: account.login_token (直连 game-login --http)"]
     S -->|need_sms| SMS["command: account.send_sms (--http)"]

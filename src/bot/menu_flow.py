@@ -36,7 +36,12 @@ class _SafeFormatDict(dict):
 
 
 def _delivered(result: ActionResult) -> bool:
-    return bool(result.success or result.skipped or (result.error or "").startswith("静默模式"))
+    return bool(
+        result.success
+        or result.skipped
+        or result.awaiting_confirmation
+        or (result.error or "").startswith("静默模式")
+    )
 
 
 def _stamp(message: ChatMessage) -> tuple[int, int]:
@@ -372,6 +377,7 @@ class MenuFlow:
                 )
                 self._sessions[key] = session
                 if not self._execute_from(chat_name, message, snapshot, trigger_target, session):
+                    self._sessions.pop(key, None)
                     return True
                 handled = True
                 continue
@@ -388,10 +394,10 @@ class MenuFlow:
                 continue
 
             if body in settings.exit_keywords:
-                del self._sessions[key]
                 reply = _address(message.sender, settings.exit_reply)
                 if not self._deliver_text(chat_name, reply):
                     return True
+                self._sessions.pop(key, None)
                 self.mark_replied(chat_name, message, reply)
                 handled = True
                 continue
@@ -399,10 +405,13 @@ class MenuFlow:
             if body in settings.back_keywords:
                 if not session.history:
                     continue
+                saved = (session.node_id, list(session.history), dict(session.state), session.after, session.expires_at)
                 prev_id = session.history.pop()
                 session.after = stamp
                 session.expires_at = now + settings.session_ttl_seconds
                 if not self._execute_from(chat_name, message, snapshot, prev_id, session):
+                    session.node_id, session.history, session.state, session.after, session.expires_at = saved
+                    self._sessions[key] = session
                     return True
                 handled = True
                 continue
@@ -415,13 +424,14 @@ class MenuFlow:
                             current_node.get("invalid_reply") or "输入格式不正确，请重新输入或回复「退出」取消。"
                         )
                         invalid_reply = _address(message.sender, invalid_reply)
-                        session.after = stamp
-                        session.expires_at = now + settings.session_ttl_seconds
                         if not self._deliver_text(chat_name, invalid_reply):
                             return True
+                        session.after = stamp
+                        session.expires_at = now + settings.session_ttl_seconds
                         self.mark_replied(chat_name, message, invalid_reply)
                         handled = True
                         continue
+                saved = (session.node_id, list(session.history), dict(session.state), session.after, session.expires_at)
                 field_name = str(current_node.get("field", "")).strip()
                 if field_name:
                     session.state[field_name] = body
@@ -432,6 +442,8 @@ class MenuFlow:
                 session.after = stamp
                 session.expires_at = now + settings.session_ttl_seconds
                 if not self._execute_from(chat_name, message, snapshot, next_id, session):
+                    session.node_id, session.history, session.state, session.after, session.expires_at = saved
+                    self._sessions[key] = session
                     return True
                 handled = True
                 continue
@@ -442,10 +454,13 @@ class MenuFlow:
             next_id = str(matched.get("next", "")).strip()
             if not next_id:
                 continue
+            saved = (session.node_id, list(session.history), dict(session.state), session.after, session.expires_at)
             session.history.append(session.node_id)
             session.after = stamp
             session.expires_at = now + settings.session_ttl_seconds
             if not self._execute_from(chat_name, message, snapshot, next_id, session):
+                session.node_id, session.history, session.state, session.after, session.expires_at = saved
+                self._sessions[key] = session
                 return True
             handled = True
         return handled
