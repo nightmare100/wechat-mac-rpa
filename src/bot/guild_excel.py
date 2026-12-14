@@ -68,7 +68,7 @@ _MAX_WINDOW_MINUTES = 1440
 _MAX_IMAGES = 20
 _MAX_PENDING_JOBS = 8
 _MAX_IMAGE_BYTES = 12 * 1024 * 1024
-_MAX_BATCH_BYTES = 40 * 1024 * 1024
+_MAX_BATCH_BYTES = 150 * 1024 * 1024
 _MIN_IMAGE_SHORT_EDGE = 400
 _MIN_IMAGE_LONG_EDGE = 600
 _MIN_CROPPED_LONG_EDGE = 800
@@ -436,6 +436,10 @@ def _prepare_workbook(request, command, perception, directory, *, skill=_SKILL):
             data = perception.client.read_bytes(msg.media_url, max_bytes=_MAX_IMAGE_BYTES)
             total_bytes += len(data)
             if total_bytes > _MAX_BATCH_BYTES:
+                _LOGGER.warning(
+                    "[GuildExcel] 图片批体积超限: count=%d/%d, total_bytes=%d, limit=%d",
+                    index, len(images), total_bytes, _MAX_BATCH_BYTES,
+                )
                 raise GuildExcelError("这组图片体积过大，请分批处理。")
             try:
                 with Image.open(BytesIO(data)) as image:
