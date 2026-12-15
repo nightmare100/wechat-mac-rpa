@@ -640,7 +640,7 @@ def test_edit_workbook_fuzzy_match_and_resort(tmp_path):
         edit_workbook_file(path, parse_edit_command("请修改战报.xlsx 工作表:1队,把不存在的人的战力改为30m"))
 
 
-def test_edit_command_flow_follows_delivery_policy(tmp_path):
+def test_edit_returns_file_to_origin_before_and_after_sheet_threshold(tmp_path):
     import json
     from openpyxl import Workbook, load_workbook
     from src.bot.group_config import GroupConfig
@@ -692,29 +692,33 @@ def test_edit_command_flow_follows_delivery_policy(tmp_path):
         flow.poll("戰神管理群")
         send_file.assert_not_called()
 
-        # 2) 在仅 1 张表时修改小红魔物分数为 900b（沿用投递策略：进度 1/2，仍不发文件）
+        # 修改指令在工作表不足门槛时也回发管理群。
         edit1 = message(text="请修改战报.xlsx 工作表:1队,把小红的魔物分数改为900b", message_type="text", chat_name="戰神管理群")
         assert flow.handle("戰神管理群", edit1) == "收到，正在修改 Excel。"
         flow.jobs[-1][1].result(timeout=5)
         flow.poll("戰神管理群")
-        send_file.assert_not_called()
-        assert any("已修改（1队，已将「战神_小红」的魔物得分从 100.00b 改为 900.00b），当前进度 1/2。" in call.args[1] for call in send_text.call_args_list)
+        assert send_file.call_count == 1
+        assert send_file.call_args.args[0] == "戰神管理群"
+        assert any("已修改（1队，已将「战神_小红」的魔物得分从 100.00b 改为 900.00b）。" in call.args[1] for call in send_text.call_args_list)
 
         # 3) 生成第 2 张工作表（凑满 2/2，发往目标群）
         cmd2 = message(text="请读取小明的图片，工作表:2队，最终输出:战报.xlsx", message_type="text", chat_name="戰神管理群")
         flow.handle("戰神管理群", cmd2)
         flow.jobs[-1][1].result(timeout=5)
         flow.poll("戰神管理群")
-        assert send_file.call_count == 1
+        assert send_file.call_count == 2
+        assert send_file.call_args.args[0] == "弓箭2战神公会"
+        send_text.reset_mock()
 
-        # 4) 凑满后再修改 1队 战力，应直接按群策略重新投递到目标群
+        # 凑满后修改仍然回发管理群。
         edit2 = message(text="请修改战报.xlsx 工作表:1队,把小明的战力改为28.5m", message_type="text", chat_name="戰神管理群")
         flow.handle("戰神管理群", edit2)
         flow.jobs[-1][1].result(timeout=5)
         flow.poll("戰神管理群")
-        assert send_file.call_count == 2
+        assert send_file.call_count == 3
         target_chat, sent_path = send_file.call_args.args
-        assert target_chat == "弓箭2战神公会"
+        assert target_chat == "戰神管理群"
+        assert all(call.args[0] == "戰神管理群" for call in send_text.call_args_list)
         wb = load_workbook(sent_path, read_only=True)
         try:
             assert list(wb["1队"].values) == [

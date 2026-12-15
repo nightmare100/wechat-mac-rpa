@@ -1183,29 +1183,10 @@ class GuildExcelFlow:
 
                 if kind == "edit" and detail_box:
                     actual_sheet, edit_detail = detail_box[0]
-                    if min_sheets > 1:
-                        sheet_count, _, _ = _inspect_workbook_sheet(delivery_file, actual_sheet)
-                        if sheet_count < min_sheets:
-                            self.send_text(
-                                origin_chat,
-                                f"已修改（{actual_sheet}，{edit_detail}），当前进度 {sheet_count}/{min_sheets}。",
-                            )
-                            return
-                    if not self.send_file(delivery_chat, delivery_file).success:
-                        if delivery_chat != origin_chat:
-                            self.send_text(origin_chat, f"Excel 已修改（{edit_detail}）并保存在本机，但未能发到「{delivery_chat}」。")
-                        else:
-                            self.send_text(origin_chat, f"Excel 已修改（{edit_detail}）并保存在本机，但未能发到群里。")
+                    if not self.send_file(origin_chat, delivery_file).success:
+                        self.send_text(origin_chat, f"Excel 已修改（{edit_detail}）并保存在本机，但未能发到群里。")
                     else:
-                        if target_message:
-                            self.send_text(delivery_chat, target_message)
-                        if delivery_chat != origin_chat:
-                            self.send_text(
-                                origin_chat,
-                                f"已修改（{actual_sheet}，{edit_detail}），Excel 已发送到「{delivery_chat}」。",
-                            )
-                        else:
-                            self.send_text(origin_chat, f"已修改（{actual_sheet}，{edit_detail}）。")
+                        self.send_text(origin_chat, f"已修改（{actual_sheet}，{edit_detail}）。")
                     return
 
                 stats_suffix = ""
