@@ -255,15 +255,21 @@ class BotLogger:
             payload["extra"] = extra
         self._append_execution("decision", payload)
 
-    def log_send(self, tick_id: int, success: bool, text: str, error: Optional[str] = None):
+    def log_send(
+        self, tick_id: int, success: bool, text: str, error: Optional[str] = None,
+        *, awaiting_confirmation: bool = False,
+    ):
         text_str = str(text) if text is not None else ""
         if success:
             self.info(f"📤 发送成功 ({len(text_str)}字): {text_str[:60]}")
+        elif awaiting_confirmation:
+            self.info(f"等待发送确认: {error}")
         else:
             self.error(f"❌ 发送失败: {error}")
         self._append_execution("send", {
             "tick_id": tick_id,
             "success": success,
+            "awaiting_confirmation": awaiting_confirmation,
             "text_length": len(text_str),
             "text_preview": text_str[:200],
             "error": error,

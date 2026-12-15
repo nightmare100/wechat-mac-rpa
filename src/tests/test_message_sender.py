@@ -160,6 +160,25 @@ class TestPasteVerification:
         assert sender.in_silent_whitelist("柚子群 (12)") is True
         assert sender.in_silent_whitelist("旧柚子群备份") is False
 
+    def test_confirmation_accepts_one_second_earlier_timestamp_without_reusing_existing_id(self, monkeypatch):
+        monkeypatch.setattr("src.action.message_sender.time.sleep", Mock())
+        monkeypatch.setattr("src.action.message_sender.time.time", lambda: 1001.2)
+        published = []
+
+        def snapshot(chat, text, since):
+            return Counter(identity for identity, timestamp in [("old", 1000), *published] if timestamp >= since)
+
+        sender = WeChatMessageSender(
+            automation=MockSystemAutomation(pasted_texts=["在呀"]), outgoing_text_snapshot=snapshot,
+        )
+        press_return = Mock(side_effect=lambda: (published.append(("new", 1000)) or 0, ""))
+        monkeypatch.setattr(sender, "_send_return", press_return)
+
+        result = sender.send("在呀", chat_name="甲群")
+
+        assert result.success
+        press_return.assert_called_once()
+
     def test_return_without_a_new_outgoing_message_is_unconfirmed(self, monkeypatch):
         monkeypatch.setattr("src.action.message_sender.time.sleep", Mock())
         automation = MockSystemAutomation(pasted_texts=["在呀"])

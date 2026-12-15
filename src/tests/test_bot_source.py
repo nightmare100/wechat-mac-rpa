@@ -164,6 +164,23 @@ def test_vision_send_snapshot_counts_own_text_in_the_expected_chat(monkeypatch):
     extractor.extract.assert_called_once_with(layout)
 
 
+def test_visible_confirmation_accepts_same_title_tolerance_as_chat_opener(monkeypatch):
+    bot = bot_stub()
+    bot.perception.capture = Mock()
+    bot.perception.ocr = Mock()
+    bot.perception.layout = Mock()
+    layout = SimpleNamespace(chat_name="箭2战神公会（143）")
+    bot.perception.layout.parse.return_value = layout
+    extractor = Mock()
+    extractor.extract.return_value = [ChatMessage("在呀", "自己", SenderType.SELF, "弓箭2战神公会")]
+    monkeypatch.setattr("src.message.extractor.MessageExtractor", Mock(return_value=extractor))
+
+    assert bot._visible_outgoing_text_snapshot("弓箭2战神公会", "在呀") == Counter({"visible": 1})
+    layout.chat_name = "别的公会"
+    with pytest.raises(RuntimeError, match="无法确认"):
+        bot._visible_outgoing_text_snapshot("弓箭2战神公会", "在呀")
+
+
 def test_visible_send_snapshot_tolerates_ocr_punctuation_and_minor_typos(monkeypatch):
     bot = bot_stub("tracememo")
     layout = SimpleNamespace(chat_name="人格测试（3）")

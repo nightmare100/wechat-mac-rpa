@@ -170,6 +170,12 @@ class TestBotLogger:
         assert records[0]["text_preview"] == text[:200]
         assert records[0]["error"] is None
 
+    def test_pending_confirmation_is_logged_as_info(self, logger, caplog):
+        with caplog.at_level(logging.INFO, logger="src.runtime"):
+            logger.log_send(6, False, "在呀", "继续查询回执", awaiting_confirmation=True)
+        assert any("等待发送确认" in r.message and r.levelno == logging.INFO for r in caplog.records)
+        assert not any("发送失败" in r.message for r in caplog.records)
+
     def test_log_send_failure(self, tmp_logs_dir, logger):
         logger.log_send(tick_id=6, success=False, text="hello", error="applescript_failed")
         logger.close()

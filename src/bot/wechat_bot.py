@@ -16,7 +16,7 @@ from threading import RLock
 from typing import Callable, Optional
 
 from src.action.chat_list_clicker import ChatListClicker
-from src.action.chat_opener import ChatOpener
+from src.action.chat_opener import ChatOpener, title_matches
 from src.action.login_recovery import LoginRecoveryStatus, WeChatLoginHandler
 from src.action.message_sender import WeChatMessageSender
 from src.bot.fixed_flow import FixedFlow
@@ -1673,7 +1673,10 @@ class WeChatBot:
         self, chat_name: str, text: str, tick_id: int, *, receipt: TextSendReceipt | None = None,
     ) -> ActionResult:
         result = self._send_text(chat_name, text, receipt=receipt) if receipt else self._send_text(chat_name, text)
-        self.logger.log_send(tick_id, success=result.success, text=text, error=result.error)
+        self.logger.log_send(
+            tick_id, success=result.success, text=text, error=result.error,
+            awaiting_confirmation=getattr(result, "awaiting_confirmation", False) is True,
+        )
         self.debug_logger.log_action("send", action_input=text, success=result.success, error=result.error or "")
         if result.success and not result.skipped:
             state = self.global_store.chats.get(chat_name)
@@ -2257,7 +2260,7 @@ class WeChatBot:
         capture = self.perception.capture.capture()
         layout_parser = self.perception.layout
         layout = layout_parser.parse(self.perception.ocr.recognize(capture.image_path), capture.image_path)
-        if not chat_name or _normalize_chat_name(layout.chat_name) != _normalize_chat_name(chat_name):
+        if not title_matches(layout.chat_name or "", chat_name):
             raise RuntimeError("无法确认当前微信聊天")
         messages = MessageExtractor(layout_parser.profile).extract(layout)
         return Counter(

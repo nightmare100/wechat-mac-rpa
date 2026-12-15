@@ -287,7 +287,7 @@ class WeChatMessageSender(MessageSender):
         visible_before = self._read_visible_text_snapshot(chat_name, text)
         started_at = time.time()
         pending = TextSendReceipt(
-            chat_name, text, int(started_at), before, time.monotonic(), started_at, visible_before,
+            chat_name, text, since, before, time.monotonic(), started_at, visible_before,
         )
         try:
             rc, err = self._send_return()
