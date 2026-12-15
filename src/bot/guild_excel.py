@@ -383,13 +383,21 @@ def _run_codex(request, images, directory, skill):
         env = {key: os.environ[key] for key in (
             "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "CODEX_HOME", "OPENAI_API_KEY",
         ) if key in os.environ}
-        subprocess.run(args, cwd=directory, input=prompt.encode("utf-8"), stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=_CODEX_TIMEOUT_SECONDS, check=True, env=env)
+        for attempt in range(2):
+            response.unlink(missing_ok=True)
+            try:
+                subprocess.run(args, cwd=directory, input=prompt.encode("utf-8"), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=_CODEX_TIMEOUT_SECONDS, check=True, env=env)
+                break
+            except subprocess.TimeoutExpired:
+                if attempt == 1:
+                    raise
+                _LOGGER.warning("[GuildExcel] Codex 识别首次超时，重新识别本批 %d 张图片", len(images))
         data = json.loads(response.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise GuildExcelError("Codex CLI 或识别结果不可用，请检查本机配置。") from exc
     except subprocess.TimeoutExpired as exc:
-        raise GuildExcelError("Codex 识别超时，请减少图片数量后重试。") from exc
+        raise GuildExcelError("Codex 识别连续两次超时，请减少图片数量后重试。") from exc
     except (subprocess.CalledProcessError, ValueError) as exc:
         raise GuildExcelError("Codex 识别失败，请检查本机 Codex 登录和配置。") from exc
     if not isinstance(data, dict) or data.get("error") or any(

@@ -14,6 +14,44 @@ def message(**fields):
     return replace(base, **fields)
 
 
+@pytest.mark.parametrize("outcome, expected_calls", [("success", 1), ("retry_success", 2), ("timeout", 2), ("failed", 1)])
+def test_codex_retries_timeout_once_and_discards_partial_result(tmp_path, monkeypatch, outcome, expected_calls):
+    import json
+    import subprocess
+    from src.bot import guild_excel
+
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("识别截图", encoding="utf-8")
+    request = parse_command("请读取小明的图片，工作表:一队，最终输出:战报.xlsx")
+    response = tmp_path / "recognition.json"
+    calls = []
+    records = {"members": [{"name": "甲", "power": 100}], "scores": [{"name": "甲", "score": 200}], "error": None}
+
+    def run(args, **kwargs):
+        assert not response.exists()
+        assert kwargs["timeout"] == 300
+        calls.append(args)
+        if outcome == "failed":
+            raise subprocess.CalledProcessError(1, args)
+        if outcome == "timeout" or (outcome == "retry_success" and len(calls) == 1):
+            response.write_text('{"members":', encoding="utf-8")
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        response.write_text(json.dumps(records), encoding="utf-8")
+
+    monkeypatch.setattr(guild_excel.subprocess, "run", run)
+    if outcome == "timeout":
+        with pytest.raises(GuildExcelError, match="连续两次超时"):
+            guild_excel._run_codex(request, [], tmp_path, skill)
+    elif outcome == "failed":
+        with pytest.raises(GuildExcelError, match="识别失败"):
+            guild_excel._run_codex(request, [], tmp_path, skill)
+    else:
+        assert guild_excel._run_codex(request, [], tmp_path, skill) == response
+        assert json.loads(response.read_text()) == records
+    assert len(calls) == expected_calls
+
+
 def test_excel_help_replies_with_valid_examples_without_queueing_work(tmp_path):
     from src.bot.guild_excel import GuildExcelFlow, parse_edit_command, parse_merge_command
 
