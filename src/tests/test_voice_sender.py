@@ -110,8 +110,28 @@ def test_switch_failure_never_presses_key():
 
 def test_too_long_rejected_before_touching_anything():
     run, keys = FakeRun(), []
-    result = _sender(run, keys).send_wav(_wav(59))
+    result = _sender(run, keys).send_wav(_wav(60))
     assert not result.success and keys == [] and run.calls == []
+
+
+def test_recording_uses_short_buffers_around_playback():
+    run = FakeRun()
+    events = []
+
+    def execute(cmd, **kwargs):
+        if cmd[0] == "ffmpeg" and "-list_devices" not in cmd:
+            events.append("play")
+        return run(cmd, **kwargs)
+
+    sender = VoiceSender(
+        run=execute, key=lambda down: events.append(("key", down)),
+        sleep=lambda seconds: events.append(("sleep", seconds)), http=object(),
+    )
+    assert sender.send_wav(_wav(59)).success
+    assert events == [
+        ("sleep", 1.0), ("key", True), ("sleep", 0.3),
+        "play", ("sleep", 0.15), ("key", False),
+    ]
 
 
 def test_tune_params_and_style_appended():

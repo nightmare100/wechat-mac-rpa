@@ -45,6 +45,16 @@ def test_load_schedules_skips_invalid_and_example(tmp_path):
     assert load_schedules(tmp_path / "missing.json") == []
 
 
+def test_voice_templates_use_configured_bot_name(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOT_NAME", "小糯米")
+    path = _config(tmp_path, [{
+        "time": "08:00", "messages": ["早呀"], "voice_probability": 1,
+        "voice_messages": [{"text": "{{BOT_NAME}}要检查咯", "mood": "调皮"}],
+    }])
+    plans = load_voice_plans(path)
+    assert next(iter(plans.values()))[1][0]["text"] == "小糯米要检查咯"
+
+
 def test_due_window():
     schedules = [("08:00", ["早"], frozenset())]
     assert due_schedules(schedules, datetime(2026, 11, 3, 7, 59)) == []

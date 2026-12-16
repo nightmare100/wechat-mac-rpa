@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import Callable, ContextManager, Optional
 
 from src.action.voice_sender import DEFAULT_MOOD, MOODS, build_tts_input
+from src.utils.identity import render_persona, unresolved_persona_vars
 from src.models.base import ActionResult
 
 _logger = logging.getLogger("src.scheduled_push")
@@ -120,7 +121,10 @@ def _parse_voice_line(raw) -> VoiceLine:
         raw = {"text": raw}
     if not isinstance(raw, dict) or not str(raw.get("text", "")).strip():
         raise ValueError("缺少 text")
-    line = {"text": str(raw["text"]).strip(), "mood": raw.get("mood") or DEFAULT_MOOD}
+    text = render_persona(str(raw["text"]).strip())
+    if unresolved_persona_vars(text):
+        raise ValueError("语音模板中的昵称未配置")
+    line = {"text": text, "mood": raw.get("mood") or DEFAULT_MOOD}
     for k in ("rate", "volume"):
         if raw.get(k) is not None:
             line[k] = raw[k]

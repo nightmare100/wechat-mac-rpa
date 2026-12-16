@@ -42,8 +42,8 @@ MOODS: dict[str, tuple[Optional[str], Optional[str]]] = {
 }
 DEFAULT_MOOD = "平静"
 MAX_SECONDS = 60.0          # 微信单条语音上限
-PRE_ROLL = 1.5              # 按下 Option 后等多久再播放，避免吞掉开头
-POST_ROLL = 0.5             # 播完后等多久再松开
+PRE_ROLL = 0.3              # 给微信开始录音留出短缓冲
+POST_ROLL = 0.15            # 给虚拟声卡播放尾部留出短缓冲
 RIGHT_OPTION_KEYCODE = 61
 _NX_DEVICERALTKEYMASK = 0x40  # 右 Alt 的设备位；微信只认右 Option
 
