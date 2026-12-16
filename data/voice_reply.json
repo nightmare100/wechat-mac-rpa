@@ -4,7 +4,7 @@
   "dry_run": false,
   "hours": [8, 22],
   "max_chars": 20,
-  "rate_by_length": [0.9, 1.2],
+  "rate_by_length": [1.05, 1.15],
   "moods": ["撒娇", "调皮", "开心", "安慰", "惊讶"],
   "scenes": {"被夸感谢": 0.15, "斗嘴调侃": 0.15, "安慰": 0.2},
   "request": {"window_minutes": 10, "probabilities": [0.2, 0.4, 0.6]}
