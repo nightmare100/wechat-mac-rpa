@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -435,36 +436,57 @@ def _prepare_workbook(request, command, perception, directory, *, skill=_SKILL):
     try:
         messages = perception.recent_group_messages(command.chatroom_id, command.create_time - window_seconds)
         images = select_images(messages, command, request.nickname, window_minutes=window_minutes)
-        paths, total_bytes = [], 0
-        dimensions: list[tuple[int, int]] = []
-        low_res: list[tuple[int, int, int]] = []
-        for index, msg in enumerate(images, start=1):
-            if not msg.media_url:
-                raise GuildExcelError(f"有图片尚未能从 TraceMemo 读取，请在微信打开原图后重试。{_IMAGE_SEND_HINT}")
-            data = perception.client.read_bytes(msg.media_url, max_bytes=_MAX_IMAGE_BYTES)
-            total_bytes += len(data)
-            if total_bytes > _MAX_BATCH_BYTES:
-                _LOGGER.warning(
-                    "[GuildExcel] 图片批体积超限: count=%d/%d, total_bytes=%d, limit=%d",
-                    index, len(images), total_bytes, _MAX_BATCH_BYTES,
+        paths, dimensions, total_sizes = {}, {}, {}
+        pending = list(enumerate(images, start=1))
+        for attempt in range(3):
+            if attempt:
+                _LOGGER.info("[GuildExcel] 等待 10 秒后重拉 %d 张低清图，第 %d/2 轮", len(pending), attempt)
+                time.sleep(10)
+                refreshed = perception.recent_group_messages(
+                    command.chatroom_id, command.create_time - window_seconds,
                 )
-                raise GuildExcelError("这组图片体积过大，请分批处理。")
-            try:
-                with Image.open(BytesIO(data)) as image:
-                    extension = _IMAGE_EXTENSIONS.get(image.format)
-                    width, height = image.size
-                    if extension is None or width * height > 24_000_000:
-                        raise ValueError("unsupported image")
-                    image.verify()
-            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-                raise GuildExcelError("有图片格式不支持、损坏或尺寸过大，请重新发图。") from exc
-            dimensions.append((width, height))
-            if _is_low_res_image(width, height):
-                low_res.append((index, width, height))
-                continue
-            path = directory / f"image-{index:02d}{extension}"
-            path.write_bytes(data)
-            paths.append(path)
+                by_local = {msg.local_id: msg for msg in refreshed if msg.local_id is not None}
+                by_server = {msg.server_id: msg for msg in refreshed if msg.server_id not in (None, "", "0")}
+                pending = [
+                    (index, by_server.get(msg.server_id, by_local.get(msg.local_id, msg)))
+                    for index, msg in pending
+                ]
+            low_res = []
+            total_bytes = sum(total_sizes.values())
+            for index, msg in pending:
+                if not msg.media_url:
+                    raise GuildExcelError(f"有图片尚未能从 TraceMemo 读取，请在微信打开原图后重试。{_IMAGE_SEND_HINT}")
+                data = perception.client.read_bytes(msg.media_url, max_bytes=_MAX_IMAGE_BYTES)
+                total_bytes += len(data)
+                if total_bytes > _MAX_BATCH_BYTES:
+                    _LOGGER.warning(
+                        "[GuildExcel] 图片批体积超限: count=%d/%d, total_bytes=%d, limit=%d",
+                        index, len(images), total_bytes, _MAX_BATCH_BYTES,
+                    )
+                    raise GuildExcelError("这组图片体积过大，请分批处理。")
+                try:
+                    with Image.open(BytesIO(data)) as image:
+                        extension = _IMAGE_EXTENSIONS.get(image.format)
+                        width, height = image.size
+                        if extension is None or width * height > 24_000_000:
+                            raise ValueError("unsupported image")
+                        image.verify()
+                except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+                    raise GuildExcelError("有图片格式不支持、损坏或尺寸过大，请重新发图。") from exc
+                dimensions[index] = (width, height)
+                if _is_low_res_image(width, height):
+                    low_res.append((index, width, height))
+                    continue
+                path = directory / f"image-{index:02d}{extension}"
+                path.write_bytes(data)
+                paths[index] = path
+                total_sizes[index] = len(data)
+            if not low_res:
+                break
+            pending_indices = {index for index, _, _ in low_res}
+            pending = [(index, msg) for index, msg in pending if index in pending_indices]
+        paths = [paths[index] for index in sorted(paths)]
+        dimensions = list(dimensions.values())
     except TraceMemoError as exc:
         raise GuildExcelError(f"TraceMemo 读取群图片失败，请确认原图可打开后重试。{_IMAGE_SEND_HINT}") from exc
 

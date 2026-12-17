@@ -261,7 +261,8 @@ def test_menu_write_waits_only_for_the_target_workbook(tmp_path):
         assert locked.is_file()
 
 
-def test_workbook_rejects_thumbnail_images_before_calling_codex(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recover_round", [None, 1, 2])
+def test_workbook_retries_only_low_resolution_images(tmp_path, monkeypatch, recover_round):
     from io import BytesIO
     from PIL import Image
     from src.bot import guild_excel
@@ -291,6 +292,17 @@ def test_workbook_rejects_thumbnail_images_before_calling_codex(tmp_path, monkey
         message(local_id=3, media_url="/media/thumb2"),
     ]
     perception.client.read_bytes.side_effect = lambda url, max_bytes=None: blobs[url]
+    refreshed = [
+        message(local_id=1, media_url="/media/hd"),
+        message(local_id=2, media_url="/media/recovered2"),
+        message(local_id=3, media_url="/media/recovered3"),
+    ]
+    initial = perception.recent_group_messages.return_value
+    if recover_round is not None:
+        perception.recent_group_messages.side_effect = [initial] * recover_round + [refreshed]
+        blobs.update({"/media/recovered2": hd_buf.getvalue(), "/media/recovered3": hd_buf.getvalue()})
+    sleep = Mock()
+    monkeypatch.setattr(guild_excel.time, "sleep", sleep)
     request = parse_command("请读取小明的图片，工作表:一队，最终输出:战报.xlsx")
     command = message(create_time=1100, local_id=10)
 
@@ -299,9 +311,20 @@ def test_workbook_rejects_thumbnail_images_before_calling_codex(tmp_path, monkey
 
     work_dir = tmp_path / "work"
     work_dir.mkdir()
-    with pytest.raises(GuildExcelError, match=r"2/3 张图片分辨率过低.*210×467.*机器人微信端点击加载原图"):
-        guild_excel.create_workbook(request, command, perception, work_dir, skill=fake_skill)
-    run_codex.assert_not_called()
+    if recover_round is None:
+        with pytest.raises(GuildExcelError, match=r"2/3 张图片分辨率过低.*210×467.*机器人微信端点击加载原图"):
+            guild_excel._prepare_workbook(request, command, perception, work_dir, skill=fake_skill)
+        run_codex.assert_not_called()
+    else:
+        guild_excel._prepare_workbook(request, command, perception, work_dir, skill=fake_skill)
+        run_codex.assert_called_once()
+        assert [p.name for p in run_codex.call_args.args[1]] == ["image-01.png", "image-02.png", "image-03.png"]
+    attempts = recover_round if recover_round is not None else 2
+    assert sleep.call_count == attempts
+    assert all(c.args == (10,) for c in sleep.call_args_list)
+    downloads = [c.args[0] for c in perception.client.read_bytes.call_args_list]
+    assert downloads.count("/media/hd") == 1
+    assert len(downloads) == 3 + 2 * attempts
 
 
 def test_roster_overlap_blocks_garbled_sheet_from_publishing_and_delivery(tmp_path):
