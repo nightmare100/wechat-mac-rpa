@@ -27,6 +27,18 @@ def test_disabled(monkeypatch):
     assert FixedFlow.from_env().match(msg('@囡囡 宝藏')) is None
 
 
+@pytest.mark.parametrize('enabled', ['0', '1'])
+def test_global_switch_preserves_keywords_and_gates_all_routes(monkeypatch, enabled):
+    monkeypatch.setenv('BOT_AT_KEYWORD', '囡囡')
+    monkeypatch.setenv('FIXED_FLOW_KEYWORDS', '["符文"]')
+    monkeypatch.setenv('ENABLE_FIXED_FLOW', enabled)
+    flow = FixedFlow.from_env()
+    assert flow.keywords == ('符文',)
+    expected = '符文' if enabled == '1' else None
+    assert flow.match(msg('@囡囡 符文')) == expected
+    assert flow.match(msg('符文'), addressed=True) == expected
+
+
 @pytest.mark.parametrize('value', ['oops', '{}', '[1]', '[""]', '[" "]'])
 def test_invalid(monkeypatch, value):
     monkeypatch.setenv('FIXED_FLOW_KEYWORDS', value)

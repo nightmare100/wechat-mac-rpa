@@ -546,8 +546,11 @@ erDiagram
 在 `.env` 配置 JSON 数组，修改后重启 Bot：
 
 ```dotenv
+ENABLE_FIXED_FLOW=1
 FIXED_FLOW_KEYWORDS=["钓鱼", "符文", "公会"]
 ```
+
+`ENABLE_FIXED_FLOW` 为关键词攻略独立总开关，默认开启。设为 `0` 可保留关键词列表并暂停攻略检索，修改后重启 Bot 生效。
 
 同一条用户消息明确 @Bot（沿用 `BOT_AT_KEYWORD`），且正文包含任意关键词时，优先进入 `src/bot/fixed_flow.py`，使用命中的关键词检索 Archero2 Hub 中文首页菜单，直接回复相关页面标题与链接。不读取文章正文，不生成攻略回答，不调用语音或后台记忆生成。中文源不调用模型；日文源仅使用现有 LLM 配置进行关键词及标题翻译。
 

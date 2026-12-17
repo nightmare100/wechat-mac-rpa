@@ -11,6 +11,7 @@ from src.utils.identity import is_at_bot
 @dataclass(frozen=True)
 class FixedFlow:
     keywords: tuple[str, ...] = ()
+    enabled: bool = True
 
     @classmethod
     def from_env(cls):
@@ -20,9 +21,12 @@ class FixedFlow:
             raise ValueError('FIXED_FLOW_KEYWORDS 必须是 JSON 字符串数组') from None
         if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
             raise ValueError('FIXED_FLOW_KEYWORDS 必须是非空字符串组成的 JSON 数组')
-        return cls(tuple(dict.fromkeys(v.strip() for v in values)))
+        enabled = os.environ.get('ENABLE_FIXED_FLOW', '1').strip().lower() in ('1', 'true', 'yes', 'on')
+        return cls(tuple(dict.fromkeys(v.strip() for v in values)), enabled=enabled)
 
     def match(self, message, *, addressed: bool = False):
+        if not self.enabled:
+            return None
         text = message.text or ''
         if message.sender_type != SenderType.OTHER or not (is_at_bot(text) or addressed):
             return None
