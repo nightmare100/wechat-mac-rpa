@@ -97,6 +97,18 @@ class TestWeChatBot:
         bot.debug_logger = Mock(current=None)
         return bot
 
+    def test_night_quiet_skips_at_reply_and_service_dispatch(self, bot, monkeypatch):
+        model = Mock(last_thinking="")
+        msg = ChatMessage("@团团 在吗", "甲", SenderType.OTHER, "模拟群", is_at_me=True)
+        _configure_group_reply_simulation(bot, monkeypatch, model, [msg])
+        monkeypatch.setattr(bot.generator, "in_chime_in_quiet_hours", lambda *args, **kwargs: True)
+        bot.guild_excel_flow = Mock()
+        bot.tick()
+        model.chat.assert_not_called()
+        bot.sender.send.assert_not_called()
+        bot.guild_excel_flow.poll.assert_not_called()
+        assert msg.replied and msg.reply_text == "(夜间静默)"
+
     def test_direct_reply_off_skips_keyword_flow_and_model(self, bot, monkeypatch):
         from src.bot.fixed_flow import FixedFlow
 

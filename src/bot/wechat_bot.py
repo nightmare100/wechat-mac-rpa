@@ -942,6 +942,18 @@ class WeChatBot:
                 message_details=msg_dicts,
             )
 
+            quiet_checker = getattr(self.generator, "in_chime_in_quiet_hours", None)
+            if is_group and callable(quiet_checker) and quiet_checker(chat_name) is True:
+                retry_key = (chat_name, result.chatroom_id)
+                self._group_reply_retries.pop(retry_key, None)
+                self._fixed_flow_receipts.pop(chat_name, None)
+                for msg in unreplied:
+                    self.global_store.mark_replied(chat_name, msg, "(夜间静默)")
+                self.logger.log_decision(
+                    tick_id, should_reply=False, reason="夜间静默，暂停群聊回复", latest_text="",
+                )
+                return
+
             guild_excel = getattr(self, "guild_excel_flow", None)
             guild_excel_allowed = (
                 guild_excel is not None

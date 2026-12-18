@@ -1330,6 +1330,10 @@ class ReplyGenerator:
 
         chat_name = unreplied[-1].chat_name if unreplied else ""
 
+        if is_group and self.in_chime_in_quiet_hours(chat_name):
+            self.last_chime_in_dropped = True
+            return []
+
         last_msg = unreplied[-1]
         route_text = last_msg.text or last_msg.image_description or ""
         targets = {1: last_msg}
@@ -1749,6 +1753,8 @@ class ReplyGenerator:
 
     def group_reply_candidates(self, chat_name, messages, history, now: Optional[datetime] = None):
         """按回复入口筛选群聊未读，关闭或处于深夜静默的入口不转交给另一条路径。"""
+        if self.in_chime_in_quiet_hours(chat_name, now=now):
+            return []
         chime_on = self.is_chime_in_enabled(chat_name) and not self.in_chime_in_quiet_hours(chat_name, now=now)
         direct_on = self.is_direct_group_reply_enabled(chat_name)
         if chime_on and direct_on:
@@ -1868,7 +1874,7 @@ class ReplyGenerator:
         replies: List[str], reply_to: List[Optional[int]], history: Optional[List[ChatMessage]] = None,
     ) -> List[_GroupReply]:
         """Plan replies without opening a cooldown or follow-up window."""
-        direct_on = self.is_direct_group_reply_enabled(chat_name)
+        direct_on = self.is_direct_group_reply_enabled(chat_name) and not self.in_chime_in_quiet_hours(chat_name)
         chime_allowed = self.chime_in_allowed(chat_name)
         history = history or []
         routes, _ = self._group_reply_routes(chat_name, unreplied, history)

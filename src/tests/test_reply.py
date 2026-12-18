@@ -371,18 +371,20 @@ class TestReplyGenerator:
 
         assert gen._parse_replies('{"replies":["好的"]}') == ["好的"]
 
-    def test_persona_examples_follow_the_current_message(self):
+    def test_persona_scenario_guidance_reaches_current_message(self):
         gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)
         unread = ChatMessage(
             text="@囡囡 今天好累啊", sender="李桑", sender_type=SenderType.OTHER, chat_name="群",
         )
 
         prompt = gen._system_prompt(unreplied=[unread])
-        examples = ET.fromstring(prompt).find("examples")
-        incoming = [node.findtext("in") or "" for node in examples.findall("example")]
-
-        assert 4 <= len(incoming) <= 8
-        assert any("累" in text for text in incoming)
+        root = ET.fromstring(prompt)
+        assert root.find("examples") is None
+        guidance = root.find("response_guidance")
+        assert guidance is not None
+        tired = guidance.find("scene[@name='说今天很累']")
+        assert tired is not None
+        assert "具体的疲惫或处境" in tired.text
 
     def test_appended_sections_stay_before_final_reply_guard(self):
         gen = ReplyGenerator(llm_client=None, tool_registry=_TEST_TOOL_REGISTRY)

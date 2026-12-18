@@ -17,7 +17,7 @@ def test_labeled_natural_reply_beats_assistant_template():
         assert natural_beats_assistant(case), (case.case_id, problems(case, case.natural), problems(case, case.assistant))
 
 
-def test_assembly_uses_current_guard_and_limits_examples():
+def test_assembly_uses_current_guard_and_scenario_guidance():
     generator = ReplyGenerator(llm_client=None, tool_registry=_REGISTRY)
     persona = Path("data/persona.md").read_text(encoding="utf-8")
     snapshot = assembly_snapshot(generator, CASES[0], persona)
@@ -25,7 +25,10 @@ def test_assembly_uses_current_guard_and_limits_examples():
     assert snapshot["model_called"] is False
     assert snapshot["has_reply_guard"]
     assert snapshot["has_data_boundary"]
-    assert 4 <= snapshot["example_count"] <= 8
+    assert snapshot["example_count"] == 0
+    prompt = generator._system_prompt(unreplied=[])
+    assert "<response_guidance>" in prompt
+    assert "不提供可直接发送的例句" in prompt
     assert len(snapshot["persona_sha256"]) == 64
 
 

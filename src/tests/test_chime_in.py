@@ -442,7 +442,7 @@ def test_chime_in_blocks_at_other_person_without_starting_cooldown():
     assert _run(gen2, at_bot) == ["在呀"]
 
 
-def test_chime_in_quiet_hours_blocks_only_chime_in(monkeypatch):
+def test_quiet_hours_block_direct_replies_and_chime_in(monkeypatch):
     from datetime import datetime
 
     monkeypatch.setenv("CHIME_IN_QUIET_HOURS", "00:30-07:30")
@@ -461,7 +461,7 @@ def test_chime_in_quiet_hours_blocks_only_chime_in(monkeypatch):
     monkeypatch.setattr(gen, "in_chime_in_quiet_hours", lambda chat_name="", now=None: True)
     msg = _m("既梦", "红歪了一个")
     at_bot = _m("相缺", "@『宵桜』囡囡 在吗")
-    assert gen.group_reply_candidates("群", [msg, at_bot], [msg, at_bot]) == [at_bot]
+    assert gen.group_reply_candidates("群", [msg, at_bot], [msg, at_bot]) == []
     assert "<chime_in_allowed>false</chime_in_allowed>" in gen._build_user_prompt([msg], [msg], is_group=True)
     gen.llm_client.content = '{"replies":["@既梦 下次好运"]}'
     assert _run(gen, msg) == []
@@ -469,7 +469,7 @@ def test_chime_in_quiet_hours_blocks_only_chime_in(monkeypatch):
     assert "群" not in gen.chime_in_last
 
     gen.llm_client.content = '{"replies":["@相缺 在哒"],"chime_in":true}'
-    assert _run(gen, at_bot) == ["在哒"]
+    assert _run(gen, at_bot) == []
 
 
 def test_chime_in_quiet_hours_default_and_group_override(monkeypatch):
