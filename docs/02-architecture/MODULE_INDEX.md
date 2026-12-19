@@ -62,6 +62,18 @@
 
 ## 按文件索引
 
+### `src/bot/personal_reminders.py`
+- **定位**: 按模板向个人微信会话定时推送，可先执行后台子命令准备文案与素材
+- **配置**: `data/personal_reminders.json`，按修改时间自动重读；示例为 `data/personal_reminders.json.example`
+- **职责**: 每日/指定星期/指定日期/以 start_date 为基准每 N 日的调度、时区与模板展开、SQLite 发送占位去重
+- **接入**: `WeChatBot.run_auto()` 在角色休眠判断前检查；发送复用 UI 链路和窗口锁，独立校验目标会话与白名单
+
+### `src/bot/reminder_commands.py` / `src/bot/moments_assets.py`
+- **定位**: 提醒子命令协议与朋友圈生图准备
+- **职责**: stdin/stdout JSON 协议、超时与取消、产物校验和保留；人物参考图与多场景组合拼接提示词，调用 Codex 内置 imagegen
+- **入口**: `scripts/prepare_moments.py --config data/moments_assets.json`，支持 `--plan-only`
+- **边界**: 不发布朋友圈；图片由个人提醒模块回传文件传输助手，真实人设图片和配置只在本机
+
 ### `src/mumu/`
 - **定位**: 独立 MuMu 模拟器 Python 工具，后续可接 Bot 工具层；当前不注册 Bot
 - **入口**: `from src.mumu import MuMuEmulatorUtil`

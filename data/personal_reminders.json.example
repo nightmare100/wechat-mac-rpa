@@ -1,0 +1,61 @@
+{
+  "enabled": false,
+  "target": "文件传输助手",
+  "timezone": "Asia/Tokyo",
+  "grace_minutes": 10,
+  "templates": {
+    "standard": "⏰ {title}\n{content}\n{date} {time}（{weekday}）"
+  },
+  "reminders": [
+    {
+      "id": "moments-assets-example",
+      "enabled": false,
+      "start_date": "2026-12-19",
+      "interval_days": 3,
+      "time": "18:00",
+      "template": "standard",
+      "variables": {
+        "title": "该发朋友圈了",
+        "content": "以下是这次准备的文案与配图。"
+      },
+      "command": {
+        "args": [".venv/bin/python", "scripts/prepare_moments.py", "--config", "data/moments_assets.json"],
+        "timeout_seconds": 1800
+      }
+    },
+    {
+      "id": "every-three-days-example",
+      "enabled": false,
+      "start_date": "2026-12-19",
+      "interval_days": 3,
+      "time": "09:00",
+      "template": "standard",
+      "variables": {
+        "title": "每三日提醒示例",
+        "content": "从起始日期开始，每隔三天提醒一次。"
+      }
+    },
+    {
+      "id": "weekday-example",
+      "enabled": false,
+      "time": "09:00",
+      "weekdays": [1, 2, 3, 4, 5],
+      "template": "standard",
+      "variables": {
+        "title": "工作日提醒示例",
+        "content": "替换为实际要提醒自己的内容。"
+      }
+    },
+    {
+      "id": "one-off-example",
+      "enabled": false,
+      "date": "2026-12-25",
+      "time": "18:00",
+      "template": "standard",
+      "variables": {
+        "title": "单次提醒示例",
+        "content": "替换日期、时间和提醒内容。"
+      }
+    }
+  ]
+}

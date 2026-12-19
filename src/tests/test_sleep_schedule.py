@@ -59,6 +59,38 @@ def _fake_bot():
 
 
 class TestBotSleep:
+    def test_personal_reminders_continue_during_character_sleep(self, monkeypatch):
+        bot = _fake_bot()
+        bot._tick_id = 0
+        bot.ignore_sleep_hours = False
+        bot._check_sleep = lambda now: WeChatBot._check_sleep(bot, now)
+        bot.personal_reminder_pusher = Mock()
+        bot.scheduled_pusher = Mock()
+        bot.tick = Mock()
+        monkeypatch.setattr("src.bot.wechat_bot.datetime", Mock(now=lambda: _at("03:00")))
+        monkeypatch.setattr("src.bot.wechat_bot.time.sleep", lambda seconds: setattr(bot, "running", False))
+
+        WeChatBot.run_auto(bot)
+
+        bot.personal_reminder_pusher.run_due.assert_called_once_with()
+        bot.scheduled_pusher.run_due.assert_not_called()
+        bot.tick.assert_not_called()
+
+    def test_personal_reminder_failure_does_not_block_bot_loop(self, monkeypatch):
+        bot = _fake_bot()
+        bot._tick_id = 0
+        bot._check_sleep = lambda now: False
+        bot.personal_reminder_pusher = Mock()
+        bot.personal_reminder_pusher.run_due.side_effect = RuntimeError("模拟提醒异常")
+        bot.scheduled_pusher = Mock()
+        bot.tick = Mock(side_effect=lambda: setattr(bot, "running", False))
+        monkeypatch.setattr("src.bot.wechat_bot.time.sleep", lambda seconds: None)
+
+        WeChatBot.run_auto(bot)
+
+        bot.scheduled_pusher.run_due.assert_called_once_with()
+        bot.tick.assert_called_once_with()
+
     def test_ignore_sleep_keeps_polling_and_scheduled_push_running(self, monkeypatch):
         bot = _fake_bot()
         bot.ignore_sleep_hours = True

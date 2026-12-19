@@ -21,6 +21,7 @@ from src.action.login_recovery import LoginRecoveryStatus, WeChatLoginHandler
 from src.action.message_sender import WeChatMessageSender
 from src.bot.fixed_flow import FixedFlow
 from src.bot.scheduled_push import ScheduledPusher, load_mood_styles, load_rate_jitter
+from src.bot.personal_reminders import PersonalReminderPusher
 from src.utils.time_window import in_sleep_window, parse_sleep_hours
 from src.capture.window_capture import WeChatNotReadyError
 from src.logging.bot_logger import BotLogger, get_logger
@@ -609,6 +610,10 @@ class WeChatBot:
             last_activity=self.global_store.last_message_time,
             window_lock=self._window_lock,
         )
+        self.personal_reminder_pusher = PersonalReminderPusher(
+            self._send_personal_reminder, send_file=self._send_personal_reminder_file,
+        )
+        self._personal_reminder_sender = None
         # 休眠时段（.env 的 SLEEP_HOURS），见 src/utils/time_window.py
         self.ignore_sleep_hours = os.environ.get("IGNORE_SLEEP_HOURS", "0").strip() == "1"
         try:
@@ -1881,6 +1886,13 @@ class WeChatBot:
         self._interval = interval
         try:
             while self.running:
+                # 个人提醒独立于角色休眠与群聊静默；休眠时也每轮检查。
+                try:
+                    reminders = getattr(self, "personal_reminder_pusher", None)
+                    if reminders is not None:
+                        reminders.run_due()
+                except Exception as e:
+                    self.logger.error(f"个人提醒异常: {e}", exc_info=True)
                 if self._check_sleep(datetime.now()):
                     time.sleep(SLEEP_CHECK_SECONDS)
                     continue
@@ -1901,6 +1913,9 @@ class WeChatBot:
                     QwenClient.log_token_stats(self.logger.runtime_logger)
                 time.sleep(max(0.0, interval - (time.monotonic() - tick_started)))
         finally:
+            reminders = getattr(self, "personal_reminder_pusher", None)
+            if reminders is not None:
+                reminders.close()
             rel_eval = getattr(self, "relationship_evaluator", None)
             if rel_eval is not None:
                 rel_eval.stop(flush=False)
@@ -2245,6 +2260,34 @@ class WeChatBot:
         except Exception:
             self.logger.warning("无法打开或校验目标聊天，取消发送")
             return False
+
+    def _send_personal_reminder_file(self, chat_name: str, path: Path) -> ActionResult:
+        return self._send_personal_reminder(chat_name, "", file_path=path)
+
+    def _send_personal_reminder(self, chat_name: str, text: str, *, file_path: Path | None = None) -> ActionResult:
+        """仅向个人提醒配置的会话发送，使用独立白名单，不改变群聊发送规则。"""
+        with self._window_lock:
+            config = self.personal_reminder_pusher.config
+            if not config.enabled or not config.target or chat_name != config.target:
+                return ActionResult(False, error="不在个人提醒指定会话中")
+            opener = ChatOpener(self.perception)
+            if not opener.open(chat_name):
+                return ActionResult(False, error="无法打开或校验个人提醒会话")
+            # 对个人会话再做完整名称校验，不接受群标题的首尾缺字容错。
+            if not any(_normalize_chat_name(title) == _normalize_chat_name(chat_name) for title in opener._titles()):
+                return ActionResult(False, error="个人提醒会话名称不完全匹配")
+            if self._personal_reminder_sender is None:
+                self._personal_reminder_sender = WeChatMessageSender(
+                    silent_mode=True, automation=self.sender.automation,
+                    outgoing_text_snapshot=self._outgoing_text_snapshot,
+                    visible_text_snapshot=self._visible_outgoing_text_snapshot,
+                    window_lock=self._window_lock,
+                )
+            sender = self._personal_reminder_sender
+            sender._silent_whitelist = {config.target}
+            if file_path is not None:
+                return sender.send_file(str(file_path), chat_name=chat_name)
+            return sender.send(text, chat_name=chat_name)
 
     def _send_text(self, chat_name: str, text: str, *, receipt: TextSendReceipt | None = None) -> ActionResult:
         with self._window_lock:

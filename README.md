@@ -65,6 +65,105 @@ MuMu 模拟器 Python 工具见 [src/mumu/README.md](src/mumu/README.md)，提�
 
 ---
 
+## 个人定时提醒
+
+Bot 支持按模板向「文件传输助手」发送个人提醒。复制
+`data/personal_reminders.json.example` 为 `data/personal_reminders.json`，
+设置顶层 `enabled: true`，填写并启用需要的提醒。示例条目默认关闭。
+
+```json
+{
+  "enabled": true,
+  "target": "文件传输助手",
+  "timezone": "Asia/Tokyo",
+  "grace_minutes": 10,
+  "templates": {
+    "standard": "⏰ {title}\n{content}\n{date} {time}（{weekday}）"
+  },
+  "reminders": [
+    {
+      "id": "workday-plan",
+      "enabled": true,
+      "time": "09:00",
+      "weekdays": [1, 2, 3, 4, 5],
+      "template": "standard",
+      "variables": {"title": "今日安排", "content": "查看今天的待办。"}
+    }
+  ]
+}
+```
+
+- 不填 `weekdays`、`date` 和间隔配置时每天发送；`weekdays` 中 1=周一、7=周日。
+  指定 `date: "2026-12-25"` 时只在该日期发送，不与 `weekdays` 同时使用。
+  不同时间或事项各写一条，使用不同且稳定的 `id`。
+- 每 N 日发送：同一条提醒设置 `"start_date": "2026-12-19"`、`"interval_days": 3`、
+  `"time": "09:00"`，即 12-19、12-22、12-25……的 09:00 推送。
+  起始日当天算第一次，按配置时区的日历日期计算，不受重启或某次漏发影响；不会在漏发后重新计时。
+  `start-date` 也可作为 `start_date` 的写法；间隔须为正整数，起始日与间隔必须同时配置，
+  不与 `date`、`weekdays` 混用。没有到起始日期时不发送。
+- 模板支持 `variables` 自定义变量，以及内置的 `{date}`、`{time}`、`{weekday}`。
+  模板按配置直接展开，不调用模型。
+- 默认按东京时间执行，可通过 `timezone` 配置 IANA 时区。
+  配置文件修改后自动重读；格式错误会暂停个人提醒并记日志。
+- 个人提醒独立于群聊白名单、夜间静默与角色休眠，不修改群聊发送规则。
+  发送复用微信 UI 剪贴板链路，并完整匹配目标会话名称。
+- 同一条提醒的同一次计划在发送前写入 `data/personal_reminders.sqlite3`，
+  重启或同时运行多个实例不会重复提交。失败、异常或结果待确认时记日志，不自动重发，
+  避免已经发送的消息重复出现；意外退出也可能导致该次提醒漏发。
+- 到点后最多允许延迟 `grace_minutes` 分钟，超过窗口不补发历史提醒。
+  Bot 必须保持运行，微信必须可操作；电脑休眠、锁屏或 Bot 停止时无法保证准点送达。
+- 首次接入代码需要重启 Bot，之后仅修改提醒配置无需重启。
+
+### 子命令和朋友圈素材
+
+每条提醒可增加 `command`，到点先在后台执行，准备完成后将提醒正文、命令返回的文案、图片和文件
+依次发送到文件传输助手。后台准备不阻塞聊天轮询；准备完成后即使已超过原来的迟发窗口仍会回传。
+`command.args` 是参数列表，不经过 shell 拼接；`cwd` 默认项目目录，`timeout_seconds` 默认 300 秒。
+具体配置见 `data/personal_reminders.json.example` 中默认关闭的 `moments-assets-example`。
+
+子命令从标准输入读取 JSON：
+
+```json
+{"id":"task-id","due_at":"2026-12-21T18:00:00+09:00","variables":{"title":"该发朋友圈了"},"output_dir":"本次产物目录的绝对路径"}
+```
+
+标准输出只返回 JSON，日志写标准错误；`images` 和 `files` 可省略，
+文件路径可为绝对路径或相对 `output_dir` 的路径：
+
+```json
+{"text":"准备使用的朋友圈文案","images":["photo-1.png","photo-2.png"],"files":[]}
+```
+
+所有图片及文件会在回传前校验，并复制到 `data/personal_reminder_results/` 中保留，
+不会发送尚未生成或已被删除的文件。命令失败、超时或结果不完整时发送失败说明；
+已发出的文字、图片不会自动重新投递。任务关闭、删除或目标会话修改后，尚未投递的结果不会改发到新目标。
+Bot 正常停止时会取消排队任务并终止正在运行的子命令。
+子命令准备中遇到进程异常退出时，该次占位保留，不会在重启后自动重新生成。
+
+朋友圈生图入口为 `scripts/prepare_moments.py`，配置示例为 `data/moments_assets.json.example`。
+复制为 `data/moments_assets.json` 后填写真实人物参考图及场景：
+
+- `reference_images`：同一人物的一组参考图，统一放在 `data/user_profile/`，并在此列出实际文件路径；路径相对项目目录或使用绝对路径。
+- `persona`：人物设定文字，以参考图保持面部身份。
+- `scenes`：候选场景；每个场景包含 `description` 和多组 `combinations`。
+  每组组合中可配置服装、动作、光线、构图等字段；字段为列表时从中选一项，为字符串时固定使用。
+- `image_count`：每次生成 1～9 张；每张分别挑选场景、组合及候选项。
+- `caption`：配套朋友圈文案；`constraints`：统一画面要求。
+- `codex_timeout_seconds`：Codex 本次生图的超时，默认 900 秒；外层子命令的超时需更长。
+
+脚本使用本机已登录的 `codex exec`，逐张附上全部人物参考图，按 `imagegen` Skill 调用内置生图工具，
+不自动切换为 API 生图。生成图片和 `photo_plan.json`（所选场景、组合、提示词）都留在本次产物目录。
+图片数量、文件存在性及可读性通过校验后才回传。人物一致性和画面质量仍需实际查看成品确认。
+该流程只准备素材和发到文件传输助手，朋友圈由用户手动发布。
+
+只检查配置和提示词、暂不生图：
+
+```bash
+.venv/bin/python scripts/prepare_moments.py --plan-only <<'JSON'
+{"id":"preview","due_at":"2026-12-21T18:00:00+09:00","output_dir":"data/moments/preview"}
+JSON
+```
+
 ## 权限说明
 
 Bot 通过 macOS 公开 API 与微信交互，需要以下系统权限：
