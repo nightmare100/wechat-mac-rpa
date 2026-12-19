@@ -943,16 +943,11 @@ class WeChatBot:
             )
 
             quiet_checker = getattr(self.generator, "in_chime_in_quiet_hours", None)
-            if is_group and callable(quiet_checker) and quiet_checker(chat_name) is True:
+            night_quiet = is_group and callable(quiet_checker) and quiet_checker(chat_name) is True
+            if night_quiet:
+                # 静默只取消聊天重试；功能轮询、指令与结果回传继续执行。
                 retry_key = (chat_name, result.chatroom_id)
                 self._group_reply_retries.pop(retry_key, None)
-                self._fixed_flow_receipts.pop(chat_name, None)
-                for msg in unreplied:
-                    self.global_store.mark_replied(chat_name, msg, "(夜间静默)")
-                self.logger.log_decision(
-                    tick_id, should_reply=False, reason="夜间静默，暂停群聊回复", latest_text="",
-                )
-                return
 
             guild_excel = getattr(self, "guild_excel_flow", None)
             guild_excel_allowed = (
@@ -1124,6 +1119,16 @@ class WeChatBot:
                 (not chime_checker(chat_name)) if callable(chime_checker)
                 else getattr(self.generator, "enable_chime_in", True) is False
             )
+            if night_quiet:
+                # 关键词资料属于功能请求，仍遵循它原有的开关。
+                if not direct_reply_disabled and self._handle_fixed_flow(chat_name, to_reply, tick_id):
+                    return
+                for msg in to_reply:
+                    self.global_store.mark_replied(chat_name, msg, "(夜间静默)")
+                self.logger.log_decision(
+                    tick_id, should_reply=False, reason="夜间静默，暂停聊天回复", latest_text="",
+                )
+                return
             if direct_reply_disabled or chime_in_disabled:
                 eligible = self.generator.group_reply_candidates(chat_name, to_reply, all_messages)
                 eligible_ids = {id(msg) for msg in eligible}

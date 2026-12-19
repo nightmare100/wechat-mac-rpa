@@ -784,6 +784,43 @@ def test_parse_merge_command():
         parse_merge_command("请汇总11-31-11-32的工会魔物情报")
 
 
+def test_merge_consolidates_war_god_team_aliases_across_dates(tmp_path):
+    from openpyxl import Workbook, load_workbook
+    from src.bot import guild_excel
+
+    if not (guild_excel._SKILL / "scripts" / "merge.py").is_file():
+        pytest.skip("local guild-monster-excel merge script is not installed")
+
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    for filename, names, power, score in (
+        ("12-17.xlsx", ("二队", "三队"), "20m", "1t"),
+        ("12-18.xlsx", ("戰神贰队", "戰神三队"), "25m", "2t"),
+    ):
+        book = Workbook()
+        book.remove(book.active)
+        for name in names:
+            ws = book.create_sheet(name)
+            ws.append(("名称", "战力", "魔物得分"))
+            ws.append(("模拟成员", power, score))
+        book.save(daily / filename)
+        book.close()
+
+    output = tmp_path / "汇总.xlsx"
+    guild_excel.merge_group_workbooks(daily, output)
+    book = load_workbook(output, read_only=True)
+    try:
+        assert book.sheetnames == ["二队", "三队", "人员变动"]
+        for team in ("二队", "三队"):
+            assert list(book[team].values) == [
+                ("名称", "战力", "魔物得分(12-17)", "魔物得分(12-18)", "魔物总得分"),
+                ("模拟成员", "25.00m", "1.00t", "2.00t", "3.00t"),
+            ]
+        assert book["人员变动"].max_row == 1
+    finally:
+        book.close()
+
+
 def test_merge_command_flow_consolidates_group_workbooks_and_normalizes_ocr_symbols(tmp_path):
     import hashlib
     from openpyxl import Workbook, load_workbook

@@ -97,17 +97,39 @@ class TestWeChatBot:
         bot.debug_logger = Mock(current=None)
         return bot
 
-    def test_night_quiet_skips_at_reply_and_service_dispatch(self, bot, monkeypatch):
+    @pytest.mark.parametrize("text", ["@团团 在吗", "终于通关了", "就是，排了好久"])
+    def test_night_quiet_skips_chat_but_keeps_service_polling(self, bot, monkeypatch, text):
         model = Mock(last_thinking="")
-        msg = ChatMessage("@团团 在吗", "甲", SenderType.OTHER, "模拟群", is_at_me=True)
+        msg = ChatMessage(text, "甲", SenderType.OTHER, "模拟群", is_at_me=text.startswith("@"))
         _configure_group_reply_simulation(bot, monkeypatch, model, [msg])
         monkeypatch.setattr(bot.generator, "in_chime_in_quiet_hours", lambda *args, **kwargs: True)
+        monkeypatch.setenv("ENABLE_GUILD_MONSTER_EXCEL", "1")
         bot.guild_excel_flow = Mock()
+        bot.guild_excel_flow.handle.return_value = None
+        retry_key = (msg.chat_name, None)
+        bot._group_reply_retries[retry_key] = Mock()
+        bot._retry_group_replies = Mock()
         bot.tick()
         model.chat.assert_not_called()
         bot.sender.send.assert_not_called()
-        bot.guild_excel_flow.poll.assert_not_called()
+        bot.guild_excel_flow.poll.assert_called_once_with(msg.chat_name)
+        bot._retry_group_replies.assert_not_called()
+        assert retry_key not in bot._group_reply_retries
         assert msg.replied and msg.reply_text == "(夜间静默)"
+
+    def test_night_quiet_allows_keyword_function_before_chat_filter(self, bot, monkeypatch):
+        model = Mock(last_thinking="")
+        msg = ChatMessage("@团团 符文", "甲", SenderType.OTHER, "模拟群", is_at_me=True)
+        _configure_group_reply_simulation(bot, monkeypatch, model, [msg])
+        monkeypatch.setattr(bot.generator, "in_chime_in_quiet_hours", lambda *args, **kwargs: True)
+        bot._handle_fixed_flow = Mock(return_value=True)
+
+        bot.tick()
+
+        bot._handle_fixed_flow.assert_called_once()
+        assert bot._handle_fixed_flow.call_args.args[:2] == (msg.chat_name, [msg])
+        model.chat.assert_not_called()
+        bot.global_store.mark_replied.assert_not_called()
 
     def test_direct_reply_off_skips_keyword_flow_and_model(self, bot, monkeypatch):
         from src.bot.fixed_flow import FixedFlow
@@ -131,8 +153,14 @@ class TestWeChatBot:
         bot.sender.send.assert_not_called()
         bot.global_store.mark_replied.assert_called_once_with("测试群", msg, "")
 
-    def test_guild_excel_delivers_when_group_has_no_unread(self, bot):
+    @pytest.mark.parametrize("quiet", [False, True])
+    def test_guild_excel_delivers_when_group_has_no_unread(self, bot, monkeypatch, quiet):
+        monkeypatch.setattr(bot.generator, "in_chime_in_quiet_hours", lambda *args, **kwargs: quiet)
+        monkeypatch.setenv("ENABLE_GUILD_MONSTER_EXCEL", "1")
+        monkeypatch.setenv("ENABLE_MENU_FLOW", "1")
+        bot.group_config = None
         bot.guild_excel_flow = Mock()
+        bot.menu_flow = Mock()
         bot.perception.perceive.return_value = PerceptionResult(
             chat_name="测试群", messages=[], chat_list_items=[], screenshot_path="", is_group=True,
         )
@@ -142,13 +170,16 @@ class TestWeChatBot:
         bot.tick()
 
         bot.guild_excel_flow.poll.assert_called_once_with("测试群")
+        bot.menu_flow.poll.assert_called_once_with("测试群", None, allowed=True)
 
+    @pytest.mark.parametrize("quiet", [False, True])
     def test_excel_help_and_another_users_menu_input_are_handled_in_the_same_tick(
-        self, bot, monkeypatch, tmp_path,
+        self, bot, monkeypatch, tmp_path, quiet,
     ):
         from src.bot.guild_excel import GuildExcelFlow
         from src.bot.menu_flow import MenuConfig, MenuFlow, MenuHandlerRegistry
 
+        monkeypatch.setattr(bot.generator, "in_chime_in_quiet_hours", lambda *args, **kwargs: quiet)
         monkeypatch.setenv("ENABLE_GUILD_MONSTER_EXCEL", "1")
         monkeypatch.setenv("ENABLE_MENU_FLOW", "1")
         bot.group_config = None
@@ -197,11 +228,13 @@ class TestWeChatBot:
         ]
         bot.generator.generate.assert_not_called()
 
-    def test_study_quiz_uses_group_command_and_delivers_on_empty_tick(self, bot, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("quiet", [False, True])
+    def test_study_quiz_uses_group_command_and_delivers_on_empty_tick(self, bot, monkeypatch, tmp_path, quiet):
         from src.bot.group_config import GroupConfig
         from src.bot.study_quiz import StudyQuizFlow
         from src.study_quiz import QuizResult
 
+        monkeypatch.setattr(bot.generator, "in_chime_in_quiet_hours", lambda *args, **kwargs: quiet)
         monkeypatch.setenv("ENABLE_STUDY_QUIZ", "1")
         config = tmp_path / "study-groups.json"
         config.write_text('{"groups":{"测试群":{"study_quiz":true}}}')
