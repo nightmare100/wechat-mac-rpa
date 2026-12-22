@@ -16,6 +16,8 @@ _PADDING = 45
 _ALIGNMENT = 5
 _EMPTY_MARGIN = 6
 _EMPTY_MAX_MAD = 4.5
+_SUB_MARGIN = 4
+_SUB_MAX_ERROR = 0.050
 _ASSETS = Path(__file__).with_name("assets") / "items"
 _EMPTY_TILE = Path(__file__).with_name("assets") / "empty_tile.png"
 
@@ -49,6 +51,7 @@ class StructuredBoard:
     cover_candidates: tuple[tuple[int, int], ...]
     conflicts: tuple[tuple[int, int], ...]
     empty_cells: tuple[tuple[int, int], ...] = ()
+    inferred_items: tuple[ItemPlacement, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -80,9 +83,25 @@ class StructuredBoard:
         output = []
         known_covers = set(self.cover_candidates)
         conflicts = set(self.conflicts)
+        inferred: dict[tuple[int, int], str] = {}
+        inferred_conflicts: set[tuple[int, int]] = set()
+        for item in self.inferred_items:
+            for cell in item.occupied_cells:
+                existing = inferred.get(cell)
+                if existing is not None and existing != item.item_type:
+                    inferred_conflicts.add(cell)
+                else:
+                    inferred[cell] = item.item_type
+        for cell in inferred_conflicts:
+            inferred.pop(cell, None)
+
         for cell, code in enumerate(self.matrix(complete=self.complete)):
             row, col = divmod(cell, COLS)
             if code == UNKNOWN:
+                inferred_type = inferred.get((row, col))
+                if inferred_type is not None and (row, col) not in conflicts:
+                    output.append(ObservedCell(row, col, True, inferred_type, 0.80))
+                    continue
                 if known_covers and (row, col) not in known_covers:
                     confidence = 0.0 if (row, col) in conflicts else 0.80
                     output.append(ObservedCell(row, col, True, confidence=confidence))
@@ -110,11 +129,20 @@ class _Template:
     max_error: float
 
 
+@dataclass(frozen=True)
+class _SubTemplate:
+    template: _Template
+    dy: int
+    dx: int
+    pixels: np.ndarray
+
+
 class LayoutRecognizer:
     def __init__(self, board_recognizer: BoardRecognizer | None = None):
         self.board_recognizer = board_recognizer or BoardRecognizer()
         self.templates = tuple(_load_templates())
         self._empty_tile = _load_empty_tile()
+        self._sub_templates = tuple(_load_sub_templates(self.templates, self._empty_tile))
 
     def recognize(self, image: np.ndarray) -> StructuredBoard:
         observation = self.board_recognizer.recognize(image)
@@ -132,9 +160,14 @@ class LayoutRecognizer:
             items.extend(_find_placements(padded, template))
         claims = Counter(cell for item in items for cell in item.occupied_cells)
         conflicts = tuple(sorted(cell for cell, occurrences in claims.items() if occurrences > 1))
-        empty_cells = _find_empty_cells(normalized, self._empty_tile, set(observation.cover_candidates) | set(claims))
+        covers = set(observation.cover_candidates)
+        empty_cells = _find_empty_cells(normalized, self._empty_tile, covers | set(claims))
+        inferred_items = (
+            _find_partial_placements(normalized, self._sub_templates, covers, set(claims) | set(empty_cells))
+            if covers else ()
+        )
         items.sort(key=lambda item: (item.row, item.col, item.item_type, item.rotation))
-        return StructuredBoard(board, tuple(items), observation.cover_candidates, conflicts, empty_cells)
+        return StructuredBoard(board, tuple(items), observation.cover_candidates, conflicts, empty_cells, inferred_items)
 
 
 def _load_empty_tile() -> np.ndarray | None:
@@ -160,6 +193,68 @@ def _find_empty_cells(
             if float(np.mean(np.abs(tile - empty_tile))) <= _EMPTY_MAX_MAD:
                 detected.append((row, col))
     return tuple(detected)
+
+
+def _load_sub_templates(templates: tuple[_Template, ...], empty_tile: np.ndarray | None):
+    bg = tuple(int(v) for v in np.median(empty_tile, axis=(0, 1))) if empty_tile is not None else (65, 42, 31)
+    size = _CELL - 2 * _SUB_MARGIN
+    for template in templates:
+        ox, oy = template.offset
+        tx = template.width * _CELL // 2 + ox
+        ty = template.height * _CELL // 2 + oy
+        canvas = np.full((template.height * _CELL, template.width * _CELL, 3), bg, dtype=np.uint8)
+        th, tw = template.pixels.shape[:2]
+        y0, x0 = max(0, ty), max(0, tx)
+        y1, x1 = min(canvas.shape[0], ty + th), min(canvas.shape[1], tx + tw)
+        sy0, sx0 = y0 - ty, x0 - tx
+        sy1, sx1 = sy0 + (y1 - y0), sx0 + (x1 - x0)
+        if y1 > y0 and x1 > x0:
+            fg = template.mask[sy0:sy1, sx0:sx1] > 0
+            canvas[y0:y1, x0:x1][fg] = template.pixels[sy0:sy1, sx0:sx1][fg]
+        for dy, dx in template.cells:
+            cy, cx = dy * _CELL + _SUB_MARGIN, dx * _CELL + _SUB_MARGIN
+            yield _SubTemplate(template, dy, dx, canvas[cy:cy + size, cx:cx + size].copy())
+
+
+def _find_partial_placements(
+    normalized: np.ndarray,
+    sub_templates: tuple[_SubTemplate, ...],
+    covers: set[tuple[int, int]],
+    known_occupied: set[tuple[int, int]],
+) -> tuple[ItemPlacement, ...]:
+    if not sub_templates:
+        return ()
+    inferred: dict[tuple[str, int, int, int], ItemPlacement] = {}
+    for row in range(ROWS):
+        y0, y1 = row * _CELL, (row + 1) * _CELL
+        for col in range(COLS):
+            if (row, col) in covers or (row, col) in known_occupied:
+                continue
+            patch = normalized[y0:y1, col * _CELL:(col + 1) * _CELL]
+            best: tuple[float, _SubTemplate, tuple[tuple[int, int], ...]] | None = None
+            for sub in sub_templates:
+                origin_r = row - sub.dy
+                origin_c = col - sub.dx
+                cells = tuple((origin_r + dy, origin_c + dx) for dy, dx in sub.template.cells)
+                if not all(0 <= cr < ROWS and 0 <= cc < COLS for cr, cc in cells):
+                    continue
+                if any(cell in known_occupied for cell in cells):
+                    continue
+                scores = cv2.matchTemplate(patch, sub.pixels, cv2.TM_SQDIFF_NORMED)
+                error = max(0.0, float(scores.min()))
+                if best is None or error < best[0]:
+                    best = (error, sub, cells)
+            if best is None or best[0] > _SUB_MAX_ERROR:
+                continue
+            error, sub, cells = best
+            origin_r, origin_c = row - sub.dy, col - sub.dx
+            key = (sub.template.item_type, origin_r, origin_c, sub.template.rotation)
+            prev = inferred.get(key)
+            if prev is None or error < prev.template_error:
+                inferred[key] = ItemPlacement(
+                    sub.template.item_type, origin_r, origin_c, sub.template.rotation, cells, round(error, 5)
+                )
+    return tuple(sorted(inferred.values(), key=lambda item: (item.row, item.col, item.item_type, item.rotation)))
 
 
 def _load_templates():

@@ -153,7 +153,7 @@ class TreasureFlow:
                 batch = pending_adds.setdefault(key, [])
                 if len(batch) >= session.remaining:
                     continue
-                batch.append(self._process_add_image(message))
+                batch.append(self._process_add_image(chat_name, message))
                 continue
             if not self._consume_image(chat_name, message, session):
                 return True
@@ -184,14 +184,18 @@ class TreasureFlow:
         session.remaining -= 1
         return True
 
-    def _process_add_image(self, message: ChatMessage) -> _AddOutcome:
+    def _process_add_image(self, chat_name: str, message: ChatMessage) -> _AddOutcome:
         fetched = self.fetch_image(message)
         path = Path(fetched) if fetched else None
         try:
             if path is None:
                 return _AddOutcome(message, "unreadable", "这张图片读不到")
             if hasattr(self.service, "add_image"):
-                result, refreshed = self.service.add_image(path)
+                notify = lambda text: self._deliver_text(chat_name, text)
+                try:
+                    result, refreshed = self.service.add_image(path, on_refresh_complete=notify)
+                except TypeError:
+                    result, refreshed = self.service.add_image(path)
             else:
                 result, refreshed = self.service.add(path), False
         except CoveredTreasureMapError as exc:

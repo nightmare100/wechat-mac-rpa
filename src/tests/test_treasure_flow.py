@@ -13,7 +13,7 @@ from src.treasure_map.grid import Board
 from src.treasure_map.models import AddResult, CoveredTreasureMapError, TreasureMapError
 from src.treasure_map.prediction import CELL_COUNT, ITEM_CODES
 from src.treasure_map.recognition import BoardObservation, CrownObservation
-from src.treasure_map.service import NewVersionTreasureService
+from src.treasure_map.service import NewVersionTreasureService, format_refresh_report
 from src.treasure_map.structure import ItemPlacement, StructuredBoard
 
 
@@ -358,11 +358,14 @@ def test_new_version_service_saves_to_target_and_refreshes_sqlite_every_ten_imag
     assert not database.exists()
 
     # 10th distinct image triggers SQLite refresh and populates observations.sqlite.
+    notifications = []
     tenth = tmp_path / "in_9.png"
     Image.new("RGB", (120, 140), (200, 40, 60)).save(tenth)
-    result, refreshed = service.add_image(tenth)
+    result, refreshed = service.add_image(tenth, on_refresh_complete=notifications.append)
     assert result.status == "added"
     assert refreshed is True
+    assert len(notifications) == 1
+    assert "新版藏宝图 SQLite 采样与预测模型已更新完成" in notifications[0]
     assert database.is_file()
     with sqlite3.connect(database) as conn:
         count = conn.execute(
@@ -391,3 +394,29 @@ def test_new_version_service_saves_to_target_and_refreshes_sqlite_every_ten_imag
     _, _, prediction = service.predict_image(probe)
     assert prediction["modelVersion"] == "v-test"
     assert prediction["recommendedCells"] == [{"row": 1, "col": 2}, {"row": 3, "col": 4}]
+
+
+def test_format_refresh_report_and_flow_delivery(tmp_path):
+    up = format_refresh_report(80, 88, 18.0, 20.5)
+    assert "独立布局：80 → 88 组（+8）" in up
+    assert "18.0% → 20.5%（+2.5%）" in up
+
+    dip = format_refresh_report(80, 80, 20.0, 19.2)
+    assert "本批均为已有布局" in dip
+    assert "小样本波动属正常" in dip
+
+    small = format_refresh_report(None, 5, None, None)
+    assert "当前完整布局不足 12 组" in small
+
+    class NotifyingService(FakeService):
+        def add_image(self, path, *, on_refresh_complete=None):
+            self.calls.append(("add", Path(path).name))
+            if on_refresh_complete is not None:
+                on_refresh_complete(up)
+            return self.add_result, True
+
+    flow, sent, _ = harness(tmp_path, NotifyingService())
+    flow.handle("群", [message(1, "藏宝图添加"), message(2, kind="image")])
+    texts = [item[2] for item in sent if item[0] == "text"]
+    assert any("18.0% → 20.5%（+2.5%）" in text for text in texts)
+    assert any("已加入 1 张藏宝图" in text for text in texts)

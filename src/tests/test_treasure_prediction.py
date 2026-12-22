@@ -181,3 +181,25 @@ def test_structured_board_emits_confirmed_empty_cells_with_high_confidence():
     assert by_coord[(0, 1)].item_type == "empty" and by_coord[(0, 1)].confidence == 0.90
     assert by_coord[(0, 2)].item_type is None and by_coord[(0, 2)].confidence == 0.80
     assert (0, 3) not in by_coord
+
+
+def test_inferred_partial_items_exclude_covered_extension_cells_from_recommendations():
+    # Cell (8, 6) is a revealed bottom-right corner of a 2x3 chest covering (7..8, 4..6),
+    # including covered cell (8, 5).
+    chest_cells = ((7, 4), (7, 5), (7, 6), (8, 4), (8, 5), (8, 6))
+    board = StructuredBoard(
+        Board(0, 0, 100, 120),
+        (),
+        ((7, 4), (7, 5), (7, 6), (8, 4), (8, 5), (0, 0)),
+        (),
+        inferred_items=(ItemPlacement("chest", 7, 4, 0, chest_cells, 0.02),),
+    )
+    by_coord = {(cell.row, cell.col): cell for cell in board.observations()}
+    assert by_coord[(8, 5)].revealed is True
+    assert by_coord[(8, 5)].item_type == "chest"
+    assert (0, 0) not in by_coord
+
+    index = _index()
+    prediction = index.predict(board.observations())
+    recommended = {(item["row"], item["col"]) for item in prediction["recommendedCells"]}
+    assert not (recommended & set(chest_cells))

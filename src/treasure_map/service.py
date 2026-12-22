@@ -9,10 +9,13 @@ import tempfile
 import threading
 from contextlib import closing
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
-from .catalog import DEFAULT_MODEL, DEFAULT_SOURCE, GAME_VERSION, load_index
+from .backtest import _replay, _split, _summarize
+from .catalog import DEFAULT_MODEL, DEFAULT_SOURCE, GAME_VERSION, build_catalog, layout_from_record, load_catalog, load_index
+from .constraints import ConstraintSampler
 from .dataset import scan_dataset
 from .grid import file_sha256, read_rgb
 from .models import IMAGE_SUFFIXES, AddResult, CoveredTreasureMapError, TreasureMapError
@@ -22,6 +25,41 @@ from .structure import LayoutRecognizer, StructuredBoard
 _LOG = logging.getLogger(__name__)
 DEFAULT_DATABASE = Path(__file__).resolve().parents[2] / "data" / "treasure_map" / "observations.sqlite"
 DEFAULT_REFRESH_THRESHOLD = 10
+_EVAL_SEED = 20261222
+_EVAL_DIGS = 8
+
+
+def format_refresh_report(
+    before_layouts: int | None,
+    after_layouts: int | None,
+    before_rate: float | None,
+    after_rate: float | None,
+) -> str:
+    lines = ["新版藏宝图 SQLite 采样与预测模型已更新完成"]
+    if before_layouts is not None and after_layouts is not None:
+        delta_layouts = after_layouts - before_layouts
+        if delta_layouts > 0:
+            lines.append(f"独立布局：{before_layouts} → {after_layouts} 组（+{delta_layouts}）")
+        else:
+            lines.append(f"独立布局：{after_layouts} 组（本批均为已有布局，有助于稳固统计）")
+    elif after_layouts is not None:
+        lines.append(f"当前独立布局：{after_layouts} 组")
+
+    if before_rate is not None and after_rate is not None:
+        delta = after_rate - before_rate
+        if delta >= 0.05:
+            lines.append(f"离线回测单刀中冠率：{before_rate:.1f}% → {after_rate:.1f}%（+{delta:.1f}%）")
+        elif delta <= -0.05:
+            lines.append(
+                f"离线回测单刀中冠率：{before_rate:.1f}% → {after_rate:.1f}%（{delta:.1f}%，小样本波动属正常，样本越多越稳）"
+            )
+        else:
+            lines.append(f"离线回测单刀中冠率：{after_rate:.1f}%（与更新前基本持平，样本增加后排序更稳）")
+    elif after_rate is not None:
+        lines.append(f"离线回测单刀中冠率：{after_rate:.1f}%")
+    else:
+        lines.append("当前完整布局不足 12 组，暂未计算回测命中率")
+    return "\n".join(lines)
 
 
 class NewVersionTreasureService:
@@ -80,7 +118,9 @@ class NewVersionTreasureService:
         )
         return pixels, board, prediction
 
-    def add_image(self, image_path: Path) -> tuple[AddResult, bool]:
+    def add_image(
+        self, image_path: Path, *, on_refresh_complete: Callable[[str], None] | None = None
+    ) -> tuple[AddResult, bool]:
         source = Path(image_path)
         suffix = source.suffix.lower()
         if suffix not in IMAGE_SUFFIXES:
@@ -98,7 +138,7 @@ class NewVersionTreasureService:
 
         target = self.source_dir / f"{digest}{suffix}"
         self._copy_atomic(source, target)
-        refreshed = self._maybe_refresh_sqlite()
+        refreshed = self._maybe_refresh_sqlite(on_refresh_complete=on_refresh_complete)
         return AddResult("added", target), refreshed
 
     def _find_duplicate(self, digest: str) -> Path | None:
@@ -132,7 +172,9 @@ class NewVersionTreasureService:
                 _LOG.warning("读取 SQLite 采样计数失败：%s", self.database_path, exc_info=True)
         return max(0, image_count - indexed_count)
 
-    def _maybe_refresh_sqlite(self) -> bool:
+    def _maybe_refresh_sqlite(
+        self, *, on_refresh_complete: Callable[[str], None] | None = None
+    ) -> bool:
         if self._pending_sqlite_count() < self.refresh_threshold:
             return False
         if self.async_refresh:
@@ -141,16 +183,42 @@ class NewVersionTreasureService:
                     return False
                 thread = threading.Thread(
                     target=self._run_sqlite_refresh,
+                    args=(on_refresh_complete,),
                     name="treasure-sqlite-refresh",
                     daemon=True,
                 )
                 self._refresh_thread = thread
                 thread.start()
             return True
-        self._run_sqlite_refresh()
+        self._run_sqlite_refresh(on_refresh_complete)
         return True
 
-    def _run_sqlite_refresh(self) -> None:
+    def _safe_measure_hit_rate(self) -> tuple[int | None, float | None]:
+        if not self.model_path.is_file():
+            return None, None
+        try:
+            catalog = load_catalog(self.model_path)
+            unique_layouts = len(catalog.get("layouts") or ())
+            train, _, test = _split(catalog, _EVAL_SEED)
+            index = PredictionIndex(
+                map(layout_from_record, train),
+                model_version=catalog["model_version"],
+                sampler=ConstraintSampler(train),
+            )
+            traces = _replay(index, test, "constraints", _EVAL_DIGS, _EVAL_SEED, reveal_item=True)
+            rate = _summarize(traces)["crownsPer100Digs"]
+            return unique_layouts, float(rate)
+        except (TreasureMapError, OSError, ValueError):
+            try:
+                catalog = load_catalog(self.model_path)
+                return len(catalog.get("layouts") or ()), None
+            except (TreasureMapError, OSError, ValueError):
+                return None, None
+
+    def _run_sqlite_refresh(
+        self, on_refresh_complete: Callable[[str], None] | None = None
+    ) -> None:
+        before_layouts, before_rate = self._safe_measure_hit_rate()
         try:
             summary = scan_dataset(
                 self.source_dir,
@@ -162,6 +230,21 @@ class NewVersionTreasureService:
             _LOG.info("新版藏宝图 SQLite 采样数据已更新：%s", summary)
         except (TreasureMapError, OSError, sqlite3.Error):
             _LOG.exception("新版藏宝图 SQLite 采样数据更新失败")
+            return
+
+        try:
+            build_catalog(self.source_dir, self.model_path, workers=4)
+        except (TreasureMapError, OSError):
+            _LOG.warning("重建新版预测模型失败，保留原模型", exc_info=True)
+
+        after_layouts, after_rate = self._safe_measure_hit_rate()
+        report = format_refresh_report(before_layouts, after_layouts, before_rate, after_rate)
+        _LOG.info("新版藏宝图刷新完成：%s", report.replace("\n", " | "))
+        if on_refresh_complete is not None:
+            try:
+                on_refresh_complete(report)
+            except Exception:
+                _LOG.exception("发送藏宝图采样更新通知失败")
 
     @staticmethod
     def _copy_atomic(source: Path, target: Path) -> None:
