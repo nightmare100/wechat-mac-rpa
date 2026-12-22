@@ -14,9 +14,10 @@ from src.utils.chat_utils import _normalize_chat_name
 
 _LOG = logging.getLogger(__name__)
 _UPLOAD_GRACE_SECONDS = 120
+_SESSION_TTL_SECONDS = 180
 COMMANDS = {"藏宝图预测": "predict", "藏宝图添加": "add"}
 IMAGE_SLOTS = 3
-ADD_IMAGE_SLOTS = 5
+ADD_IMAGE_SLOTS = 10
 _SLOTS = {
     "predict": IMAGE_SLOTS,
     "add": ADD_IMAGE_SLOTS,
@@ -29,6 +30,7 @@ class _Session:
     remaining: int
     after: tuple[int, int]
     remaining_digs: int | None = None
+    expires_at: float = 0.0
 
 
 def _delivered(result: ActionResult) -> bool:
@@ -131,6 +133,9 @@ class TreasureFlow:
         while self._uploads and self._uploads[0][0] <= now:
             _, folder = self._uploads.popleft()
             folder.cleanup()
+        expired = [key for key, session in self.sessions.items() if session.expires_at <= now]
+        for key in expired:
+            self.sessions.pop(key, None)
         handled = False
         pending_adds: dict[tuple[str, str], list[_AddOutcome]] = {}
         for message in sorted(messages, key=_stamp):
@@ -142,7 +147,9 @@ class TreasureFlow:
                     if not self._flush_add_batch(chat_name, key, pending_adds.pop(key)):
                         return True
                     handled = True
-                self.sessions[key] = _Session(command, _SLOTS[command], _stamp(message), remaining_digs)
+                self.sessions[key] = _Session(
+                    command, _SLOTS[command], _stamp(message), remaining_digs, now + _SESSION_TTL_SECONDS
+                )
                 self.mark_replied(chat_name, message, "")
                 handled = True
                 continue
@@ -182,6 +189,7 @@ class TreasureFlow:
             return False
         self.mark_replied(chat_name, message, reply)
         session.remaining -= 1
+        session.expires_at = monotonic() + _SESSION_TTL_SECONDS
         return True
 
     def _process_add_image(self, chat_name: str, message: ChatMessage) -> _AddOutcome:
@@ -224,6 +232,8 @@ class TreasureFlow:
             session.remaining -= len(outcomes)
             if session.remaining <= 0:
                 self.sessions.pop(key, None)
+            else:
+                session.expires_at = monotonic() + _SESSION_TTL_SECONDS
         return True
 
     def _predict(self, chat_name: str, path: Path, remaining_digs: int | None = None) -> tuple[str, bool]:

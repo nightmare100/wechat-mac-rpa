@@ -140,23 +140,23 @@ def test_two_users_keep_separate_counts(tmp_path):
     ])
     assert service.calls == [("add", "3.png"), ("predict", "4.png")]
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 2
-    assert flow.sessions[("room@chatroom", "wx_b")].remaining == 4
+    assert flow.sessions[("room@chatroom", "wx_b")].remaining == 9
     assert flow.sessions[("room@chatroom", "wx_a")].mode == "predict"
     assert flow.sessions[("room@chatroom", "wx_b")].mode == "add"
 
 
-def test_add_takes_the_next_five_images_and_stops(tmp_path):
+def test_add_takes_the_next_ten_images_and_stops(tmp_path):
     service = FakeService()
     flow, sent, marked = harness(tmp_path, service)
-    messages = [message(1, "藏宝图添加")] + [message(i, kind="image") for i in range(2, 8)]
+    messages = [message(1, "藏宝图添加")] + [message(i, kind="image") for i in range(2, 13)]
 
-    assert flow.handle("群", messages[:6])
-    assert flow.handle("群", messages[6:]) is False
-    assert service.calls == [("add", f"{i}.png") for i in range(2, 7)]
+    assert flow.handle("群", messages[:11])
+    assert flow.handle("群", messages[11:]) is False
+    assert service.calls == [("add", f"{i}.png") for i in range(2, 12)]
     assert sent == [
-        ("text", "群", "已加入 5 张藏宝图"),
+        ("text", "群", "已加入 10 张藏宝图"),
     ]
-    assert [item[0] for item in marked] == [1, 2, 3, 4, 5, 6]
+    assert [item[0] for item in marked] == list(range(1, 12))
 
 
 def test_add_batch_sends_single_mixed_summary(tmp_path, monkeypatch):
@@ -182,7 +182,7 @@ def test_add_batch_sends_single_mixed_summary(tmp_path, monkeypatch):
         ("text", "群", "处理完成（共 4 张）：已加入 2 张藏宝图，已重复 1 张，未全开 1 张（新增满 10 张，已触发 SQLite 采样数据更新）"),
     ]
     assert [item[0] for item in marked] == [1, 2, 3, 4, 5]
-    assert flow.sessions[("room@chatroom", "wx_a")].remaining == 1
+    assert flow.sessions[("room@chatroom", "wx_a")].remaining == 6
 
 
 def test_images_before_the_command_and_stickers_do_not_count(tmp_path):
@@ -420,3 +420,20 @@ def test_format_refresh_report_and_flow_delivery(tmp_path):
     texts = [item[2] for item in sent if item[0] == "text"]
     assert any("18.0% → 20.5%（+2.5%）" in text for text in texts)
     assert any("已加入 1 张藏宝图" in text for text in texts)
+
+
+def test_session_expires_after_three_minutes_of_inactivity(tmp_path, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr("src.bot.treasure_flow.monotonic", lambda: now)
+    service = FakeService()
+    flow, _, _ = harness(tmp_path, service)
+
+    flow.handle("群", [message(1, "藏宝图添加")])
+    now = 279.0  # 179s later: still active
+    assert flow.handle("群", [message(2, kind="image")]) is True
+    assert service.calls == [("add", "2.png")]
+
+    now = 459.0  # 180s after last image: expired
+    assert flow.handle("群", [message(3, kind="image")]) is False
+    assert service.calls == [("add", "2.png")]
+    assert ("room@chatroom", "wx_a") not in flow.sessions
