@@ -52,9 +52,9 @@ ol,ul{padding-left:22px}
 <section class="panel controls" aria-label="挖掘预测">
 <form id="upload" class="controls">
 <fieldset><legend>上传新版截图</legend>
-<label>截图<input id="image" name="image" type="file" accept="image/*" required></label>
+<label>截图（支持 ⌘V / Ctrl+V 粘贴）<input id="image" name="image" type="file" accept="image/*" required></label>
 <label>剩余挖掘次数<input id="digs" name="remainingDigs" type="number" min="0" max="120" step="1" placeholder="可留空"></label>
-<button class="action primary" type="submit">识别并推荐</button>
+<div class="actions"><button class="action primary" type="submit">识别并推荐</button><button class="action" id="paste" type="button">粘贴截图</button></div>
 </fieldset>
 </form>
 <hr>
@@ -122,7 +122,7 @@ function render() {
     button.classList.toggle("revealed", Boolean(known));
     button.classList.toggle("ranked", Boolean(showRank));
     button.style.backgroundColor = "";
-    button.textContent = known ? (symbols[known.itemType] || "·") : showRank ? String(rank) : "";
+    button.textContent = known ? (known.itemType ? symbols[known.itemType] : "?") : showRank ? String(rank) : "";
     if (!known && cell?.recommendScore != null && (view === "heat" || view === "probability")) {
       const portion = high > low ? (cell.recommendScore-low)/(high-low) : 0;
       button.style.backgroundColor = `rgba(199,161,76,${0.10+portion*0.45})`;
@@ -130,7 +130,7 @@ function render() {
       else if (rank) button.textContent = String(rank);
     }
     const location = `第 ${Math.floor(index/columns)+1} 行第 ${index%columns+1} 列`;
-    button.setAttribute("aria-label", location + (known ? "，已翻开 "+(items[known.itemType] || "") : rank ? "，推荐 "+rank : "，未标注"));
+    button.setAttribute("aria-label", location + (known ? "，已翻开 "+(items[known.itemType] || "物品未知") : rank ? "，推荐 "+rank : "，未标注"));
   });
   ids("recommendations").replaceChildren(...raw.map(p => {
     const li = document.createElement("li");
@@ -175,11 +175,58 @@ async function predict(path, body, options={}) {
     state.active = false;
   }
 }
+function uploadFile(file) {
+  const field = ids("digs");
+  if (!field.reportValidity()) return;
+  try {
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    ids("image").files = transfer.files;
+  } catch {}
+  const data = new FormData();
+  data.append("image", file, file.name || "clipboard.png");
+  if (field.value !== "") data.append("remainingDigs", field.value);
+  predict("/v1/treasure/predict", data, {upload:true});
+}
 ids("upload").addEventListener("submit", event => {
   event.preventDefault();
   const data = new FormData(event.currentTarget);
   if (!data.get("remainingDigs")) data.delete("remainingDigs");
   predict("/v1/treasure/predict",data,{upload:true});
+});
+window.addEventListener("paste", event => {
+  const items = event.clipboardData?.items || [];
+  for (const item of items) {
+    if (item.type.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (file) {
+        event.preventDefault();
+        uploadFile(file);
+        return;
+      }
+    }
+  }
+});
+ids("paste").addEventListener("click", async () => {
+  if (!navigator.clipboard?.read) {
+    status("当前浏览器不支持读取剪贴板，请直接按 ⌘V / Ctrl+V 粘贴。", true);
+    return;
+  }
+  try {
+    const entries = await navigator.clipboard.read();
+    for (const entry of entries) {
+      const imageType = entry.types.find(type => type.startsWith("image/"));
+      if (imageType) {
+        const blob = await entry.getType(imageType);
+        const ext = imageType.split("/")[1] || "png";
+        uploadFile(new File([blob], `clipboard.${ext}`, {type: imageType}));
+        return;
+      }
+    }
+    status("剪贴板里没有图片，请先截图后再粘贴。", true);
+  } catch {
+    status("无法读取剪贴板，请允许剪贴板权限或直接按 ⌘V / Ctrl+V 粘贴。", true);
+  }
 });
 ids("calculate").addEventListener("click", () => {
   const field = ids("digs");

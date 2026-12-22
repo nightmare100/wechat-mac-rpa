@@ -40,7 +40,7 @@ else:
     bot.treasure_flow = bot._build_treasure_flow()
     assert bot.treasure_flow is None
     messages = [ChatMessage(
-        text="藏宝图鉴别", sender="测试用户", sender_type=SenderType.OTHER,
+        text="藏宝图预测", sender="测试用户", sender_type=SenderType.OTHER,
         chat_name="测试群",
     )]
     assert bot._handle_treasure_flow("测试群", messages, 1) is False

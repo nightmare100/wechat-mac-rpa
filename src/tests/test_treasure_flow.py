@@ -1,29 +1,75 @@
-"""藏宝图指令按人分开接收接下来的 3 张图片。"""
-from dataclasses import replace
+"""藏宝图指令：藏宝图预测、藏宝图添加（关闭藏宝图鉴别）及满 10 张刷新 SQLite 采样。"""
+import json
+import sqlite3
 from pathlib import Path
 
+import numpy as np
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from src.bot.treasure_flow import TreasureFlow
 from src.models.base import ActionResult, ChatMessage, SenderType
 from src.treasure_map.grid import Board
-from src.treasure_map.models import AddResult, CoveredTreasureMapError, MatchResult, Similarity
+from src.treasure_map.models import AddResult, CoveredTreasureMapError, TreasureMapError
+from src.treasure_map.prediction import CELL_COUNT, ITEM_CODES
+from src.treasure_map.recognition import BoardObservation, CrownObservation
+from src.treasure_map.service import NewVersionTreasureService
+from src.treasure_map.structure import ItemPlacement, StructuredBoard
 
 
-class Library:
-    def __init__(self, match_result=None, add_result=None):
+def _sample_prediction(method="historical_conditional", matched=5, recommended=None):
+    recommended = [{"row": 1, "col": 2}, {"row": 3, "col": 4}] if recommended is None else recommended
+    cells = [
+        {
+            "row": idx // 10,
+            "col": idx % 10,
+            "revealed": idx == 0,
+            "itemType": "crown" if idx == 0 else None,
+            "crownProbability": None,
+            "informationGain": None,
+            "recommendScore": None if idx == 0 else (0.5 if idx == 12 else 0.2),
+        }
+        for idx in range(CELL_COUNT)
+    ]
+    return {
+        "rows": 12,
+        "columns": 10,
+        "cells": cells,
+        "matchedMapCount": matched,
+        "effectiveSampleSize": float(matched) if matched else None,
+        "confidence": "low",
+        "recommendedCells": recommended,
+        "modelVersion": "test",
+        "method": method,
+        "warnings": [],
+    }
+
+
+def _sample_board(conflicts=()):
+    return StructuredBoard(
+        Board(10, 20, 200, 240),
+        (ItemPlacement("crown", 0, 0, 0, ((0, 0),), 0.01),),
+        ((1, 2), (3, 4)),
+        conflicts,
+    )
+
+
+class FakeService:
+    def __init__(self, *, prediction=None, board=None, add_result=None, refreshed=False):
         self.calls = []
-        self.match_result = match_result or MatchResult("found", Path("images/found.png"), None)
-        self.add_result = add_result or AddResult("added", Path("images/added/new.png"))
+        self.pixels = np.full((300, 240, 3), 48, dtype=np.uint8)
+        self.board = board or _sample_board()
+        self.prediction = prediction or _sample_prediction()
+        self.add_result = add_result or AddResult("added", Path("images/new_version/new.png"))
+        self.refreshed = refreshed
 
-    def match(self, path):
-        self.calls.append(("match", Path(path).name))
-        return self.match_result
+    def predict_image(self, path):
+        self.calls.append(("predict", Path(path).name))
+        return self.pixels, self.board, self.prediction
 
-    def add(self, path):
+    def add_image(self, path):
         self.calls.append(("add", Path(path).name))
-        return self.add_result
+        return self.add_result, self.refreshed
 
 
 def message(local_id, text="", sender="甲", wxid="wx_a", kind="text", created=None):
@@ -35,15 +81,9 @@ def message(local_id, text="", sender="甲", wxid="wx_a", kind="text", created=N
     )
 
 
-def harness(tmp_path, library):
+def harness(tmp_path, service):
     sent = []
     marked = []
-    library.cover_dir = tmp_path / "cover_images"
-    reference = library.match_result.path
-    if reference is not None:
-        reference = tmp_path / reference.name
-        Image.new("RGB", (828, 1792), (48, 26, 79)).save(reference)
-        library.match_result = replace(library.match_result, path=reference)
 
     def fetch(msg):
         path = tmp_path / f"{msg.local_id}.png"
@@ -61,138 +101,91 @@ def harness(tmp_path, library):
     def mark(chat, msg, reply):
         marked.append((msg.local_id, reply))
 
-    flow = TreasureFlow(library, fetch, send_text, send_image, mark)
+    flow = TreasureFlow(service, fetch, send_text, send_image, mark)
     return flow, sent, marked
 
 
-def test_match_takes_the_next_three_images_and_stops(tmp_path):
-    library = Library()
-    flow, sent, marked = harness(tmp_path, library)
-    messages = [message(1, "藏宝图鉴别")] + [message(i, kind="image") for i in range(2, 6)]
+def test_match_command_is_disabled(tmp_path):
+    service = FakeService()
+    flow, sent, marked = harness(tmp_path, service)
+    assert flow.handle("群", [message(1, "藏宝图鉴别"), message(2, kind="image")]) is False
+    assert service.calls == []
+    assert sent == []
+    assert marked == []
+
+
+def test_predict_takes_the_next_three_images_and_stops(tmp_path):
+    service = FakeService()
+    flow, sent, marked = harness(tmp_path, service)
+    messages = [message(1, "藏宝图预测")] + [message(i, kind="image") for i in range(2, 6)]
 
     assert flow.handle("群", messages[:4])
     assert flow.handle("群", messages[4:]) is False
-    assert library.calls == [("match", "2.png"), ("match", "3.png"), ("match", "4.png")]
-    assert [item[0] for item in sent] == ["text", "image", "image", "image"]
-    assert sent[0][2] == "收到，请发送接下来的 3 张藏宝图"
+    assert service.calls == [("predict", "2.png"), ("predict", "3.png"), ("predict", "4.png")]
+    assert [item[0] for item in sent] == ["text", "text", "image", "text", "image", "text", "image"]
+    assert sent[0][2] == "收到，请发送接下来的 3 张藏宝图（建议发原图）"
+    assert "1. 第2行第3列" in sent[1][2]
+    assert "2. 第4行第5列" in sent[1][2]
+    assert "历史条件匹配（相符布局 5 组）" in sent[1][2]
     assert [item[0] for item in marked] == [1, 2, 3, 4]
 
 
 def test_two_users_keep_separate_counts(tmp_path):
-    library = Library()
-    flow, sent, marked = harness(tmp_path, library)
+    service = FakeService()
+    flow, _, _ = harness(tmp_path, service)
     flow.handle("群", [
-        message(1, "藏宝图鉴别", sender="甲", wxid="wx_a"),
+        message(1, "藏宝图预测", sender="甲", wxid="wx_a"),
         message(2, "藏宝图添加", sender="乙", wxid="wx_b"),
         message(3, kind="image", sender="乙", wxid="wx_b"),
         message(4, kind="image", sender="甲", wxid="wx_a"),
     ])
-    assert library.calls == [("add", "3.png"), ("match", "4.png")]
+    assert service.calls == [("add", "3.png"), ("predict", "4.png")]
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 2
     assert flow.sessions[("room@chatroom", "wx_b")].remaining == 2
-    assert flow.sessions[("room@chatroom", "wx_a")].mode == "match"
+    assert flow.sessions[("room@chatroom", "wx_a")].mode == "predict"
     assert flow.sessions[("room@chatroom", "wx_b")].mode == "add"
 
 
 def test_images_before_the_command_and_stickers_do_not_count(tmp_path):
-    library = Library()
-    flow, _, marked = harness(tmp_path, library)
+    service = FakeService()
+    flow, _, marked = harness(tmp_path, service)
     assert flow.handle("群", [
         message(1, kind="image"),
         message(2, kind="sticker"),
-        message(3, "@囡囡 藏宝图鉴别"),
+        message(3, "@囡囡 藏宝图预测"),
         message(4, kind="sticker"),
         message(5, kind="image"),
     ])
-    assert library.calls == [("match", "5.png")]
+    assert service.calls == [("predict", "5.png")]
     assert [item[0] for item in marked] == [3, 5]
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 2
 
 
 def test_a_new_command_restarts_only_that_user(tmp_path):
-    library = Library()
-    flow, _, _ = harness(tmp_path, library)
-    flow.handle("群", [message(1, "藏宝图鉴别"), message(2, kind="image")])
-    flow.handle("群", [message(3, "藏宝图鉴别"), message(4, kind="image")])
-    assert library.calls == [("match", "2.png"), ("match", "4.png")]
+    service = FakeService()
+    flow, _, _ = harness(tmp_path, service)
+    flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
+    flow.handle("群", [message(3, "藏宝图预测"), message(4, kind="image")])
+    assert service.calls == [("predict", "2.png"), ("predict", "4.png")]
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 2
 
 
-@pytest.mark.parametrize("similarity", [
-    None,
-    Similarity(0, 0, 0, 0, 0),
-    Similarity(10, 6, 0.6, 6, 60),
-    Similarity(10, 7, 0.7, 7, 70),
-])
-def test_unmatched_result_at_or_below_threshold_sends_only_text(tmp_path, similarity):
-    library = Library(MatchResult("not_found", Path("images/closest.png"), similarity))
-    flow, sent, marked = harness(tmp_path, library)
-    flow.handle("群", [message(1, "藏宝图鉴别"), message(2, kind="image")])
-    assert sent[1:] == [("text", "群", "未匹配成功")]
-    assert marked[1] == (2, "未匹配成功")
-
-
-def test_closest_image_reply_includes_matched_and_open_cell_counts(tmp_path):
-    similarity = Similarity(good_matches=11, inliers=8, inlier_ratio=8 / 11, coverage=8, score=800 / 11)
-    library = Library(MatchResult("not_found", Path("images/closest.png"), similarity))
-    flow, sent, marked = harness(tmp_path, library)
-
-    flow.handle("群", [message(1, "藏宝图鉴别"), message(2, kind="image")])
-
-    note = "相似匹配（匹配 8/11 格，72.7%）"
-    assert sent[1] == ("text", "群", note)
-    assert len(sent) == 3 and sent[2][:2] == ("image", "群")
-    with Image.open(sent[2][2]) as output:
-        assert output.getpixel((112, 530)) != output.getpixel((70, 530))
-    assert marked[1] == (2, note)
-
-
-@pytest.mark.parametrize("status", ["found", "not_found"])
-def test_match_reply_draws_grid_and_highlights_only_prize_cells(tmp_path, status):
-    similarity = Similarity(11, 8, 8 / 11, 8, 800 / 11)
-    library = Library(MatchResult(status, Path("reference.png"), similarity))
-    flow, sent, _ = harness(tmp_path, library)
-    library.cover_dir.mkdir()
-    template = Image.new("RGBA", (75, 75), (255, 255, 255, 0))
-    shapes = ImageDraw.Draw(template)
-    shapes.polygon([(6, 18), (24, 31), (37, 8), (50, 31), (68, 18), (58, 59), (16, 59)], fill="#ef9620")
-    shapes.rectangle((19, 48, 55, 56), fill="#fff050")
-    template.save(library.cover_dir / "prize.png")
-    board = Board(37, 493, 750, 900)
-    reference = library.match_result.path
-    with Image.open(reference) as image:
-        source = image.copy()
-    prize_bounds = board.cell_bounds(2, 3)
-    source.paste(template, prize_bounds[:2], template)
-    source.save(reference)
-    original_bytes = reference.read_bytes()
-
-    flow.handle("群", [message(1, "藏宝图鉴别"), message(2, kind="image")])
-
-    assert sent[-1][:2] == ("image", "群")
-    reply_path = Path(sent[-1][2])
-    assert reply_path != reference
-    assert reference.read_bytes() == original_bytes
-    with Image.open(reply_path) as output:
-        assert output.size == source.size
-        assert output.getpixel((20, 300)) == source.getpixel((20, 300))
-        assert output.getpixel((70, 530)) == source.getpixel((70, 530))
-        assert output.getpixel((112, 530)) != source.getpixel((112, 530))
-        assert output.getpixel((70, 568)) != source.getpixel((70, 568))
-        x, y = prize_bounds[:2]
-        tinted_background = output.getpixel((x + 9, y + 9))
-        tinted_prize = output.getpixel((x + 37, y + 51))
-        assert tinted_background != source.getpixel((x + 9, y + 9))
-        assert tinted_prize != tinted_background
-
-
-def test_reply_file_is_available_for_two_minutes_after_sending(tmp_path, monkeypatch):
+def test_predict_renders_annotated_board_and_cleans_up_after_two_minutes(tmp_path, monkeypatch):
     now = 0
     monkeypatch.setattr("src.bot.treasure_flow.monotonic", lambda: now)
-    flow, sent, _ = harness(tmp_path, Library())
+    service = FakeService(
+        prediction=_sample_prediction(method="version_prior", matched=0),
+        board=_sample_board(conflicts=((2, 2),)),
+    )
+    flow, sent, _ = harness(tmp_path, service)
 
-    flow.handle("群", [message(1, "藏宝图鉴别"), message(2, kind="image")])
-    reply_path = Path(sent[-1][2])
+    flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
+    assert "按位置先验排序" in sent[1][2]
+    assert "建议发原图" in sent[1][2]
+    assert sent[2][:2] == ("image", "群")
+    reply_path = Path(sent[2][2])
+    with Image.open(reply_path) as output:
+        assert output.width > 200 and output.height > 240
     now = 119
     flow.handle("群", [])
     assert reply_path.is_file()
@@ -201,37 +194,149 @@ def test_reply_file_is_available_for_two_minutes_after_sending(tmp_path, monkeyp
     assert not reply_path.exists()
 
 
-def test_add_reports_duplicate_without_writing_a_reply_image(tmp_path):
-    library = Library(add_result=AddResult("duplicate", Path("images/old.png")))
-    flow, sent, _ = harness(tmp_path, library)
+def test_predict_with_no_recommendations_sends_only_text(tmp_path):
+    service = FakeService(prediction=_sample_prediction(recommended=[]))
+    flow, sent, marked = harness(tmp_path, service)
+    flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
+    assert sent[1:] == [("text", "群", "当前没有可推荐的格子")]
+    assert marked[1] == (2, "当前没有可推荐的格子")
+
+
+def test_predict_error_reports_friendly_message(tmp_path, monkeypatch):
+    service = FakeService()
+    monkeypatch.setattr(service, "predict_image", lambda _: (_ for _ in ()).throw(TreasureMapError("皇冠位置不足")))
+    flow, sent, _ = harness(tmp_path, service)
+    flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
+    assert sent[1:] == [("text", "群", "皇冠位置不足（建议发原图重试）")]
+
+
+def test_add_reports_duplicate_refresh_and_covered_rejection(tmp_path, monkeypatch):
+    dup = FakeService(add_result=AddResult("duplicate", Path("images/new_version/old.png")))
+    flow, sent, _ = harness(tmp_path, dup)
     flow.handle("群", [message(1, "藏宝图添加"), message(2, kind="image")])
-    assert library.calls == [("add", "2.png")]
-    assert [item[0] for item in sent] == ["text", "text"]
-    assert sent[1][2] == "已重复"
+    assert sent[1:] == [("text", "群", "已重复")]
 
-
-def test_add_replies_with_rejection_for_a_covered_map(tmp_path, monkeypatch):
-    library = Library()
-
-    def reject(_):
-        raise CoveredTreasureMapError("该藏宝图未全开，不予收录")
-
-    monkeypatch.setattr(library, "add", reject)
-    flow, sent, marked = harness(tmp_path, library)
+    refreshed = FakeService(refreshed=True)
+    flow, sent, _ = harness(tmp_path, refreshed)
     flow.handle("群", [message(1, "藏宝图添加"), message(2, kind="image")])
+    assert sent[1:] == [("text", "群", "已加入（新增满 10 张，已触发 SQLite 采样数据更新）")]
 
+    covered = FakeService()
+    monkeypatch.setattr(
+        covered, "add_image", lambda _: (_ for _ in ()).throw(CoveredTreasureMapError("该藏宝图未全开，不予收录"))
+    )
+    flow, sent, marked = harness(tmp_path, covered)
+    flow.handle("群", [message(1, "藏宝图添加"), message(2, kind="image")])
     assert sent[1:] == [("text", "群", "该藏宝图未全开，不予收录")]
     assert marked[1] == (2, "该藏宝图未全开，不予收录")
 
 
 def test_failed_send_keeps_the_image_for_the_next_turn(tmp_path):
-    library = Library()
-    flow, sent, marked = harness(tmp_path, library)
+    service = FakeService()
+    flow, _, marked = harness(tmp_path, service)
     flow.send_image = lambda chat, path: ActionResult(success=False, error="发送失败")
-    flow.handle("群", [message(1, "藏宝图鉴别"), message(2, kind="image")])
-    assert marked == [(1, "收到，请发送接下来的 3 张藏宝图")]
+    flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
+    assert marked == [(1, "收到，请发送接下来的 3 张藏宝图（建议发原图）")]
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 3
     flow.send_image = lambda chat, path: ActionResult(success=True)
     flow.handle("群", [message(2, kind="image")])
-    assert library.calls == [("match", "2.png"), ("match", "2.png")]
+    assert service.calls == [("predict", "2.png"), ("predict", "2.png")]
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 2
+
+
+def test_new_version_service_saves_to_target_and_refreshes_sqlite_every_ten_images(tmp_path):
+    source_dir = tmp_path / "new_version"
+    database = tmp_path / "observations.sqlite"
+    model = tmp_path / "new_version_model.json"
+
+    class FakeBoardRecognizer:
+        def __init__(self):
+            self.covered = False
+
+        def recognize(self, image):
+            covers = ((0, 0),) if self.covered else ()
+            return BoardObservation(
+                Board(0, 0, 100, 120),
+                (CrownObservation(0, 1, 0.01),),
+                covers,
+            )
+
+    class FakeLayoutRecognizer:
+        def __init__(self):
+            self.board_recognizer = FakeBoardRecognizer()
+
+        def recognize(self, image):
+            return _sample_board()
+
+    recognizer = FakeLayoutRecognizer()
+    service = NewVersionTreasureService(
+        source_dir=source_dir,
+        model_path=model,
+        database_path=database,
+        refresh_threshold=10,
+        async_refresh=False,
+        recognizer=recognizer,
+    )
+
+    # Missing model gives a clear domain error without crashing initialization.
+    probe = tmp_path / "probe.png"
+    Image.new("RGB", (120, 140), (10, 20, 30)).save(probe)
+    with pytest.raises(TreasureMapError, match="build-model"):
+        service.predict_image(probe)
+
+    # Covered maps are rejected.
+    recognizer.board_recognizer.covered = True
+    with pytest.raises(CoveredTreasureMapError):
+        service.add_image(probe)
+    recognizer.board_recognizer.covered = False
+
+    # Add 9 distinct images: saved directly under source_dir, no SQLite refresh yet.
+    for idx in range(9):
+        img = tmp_path / f"in_{idx}.png"
+        Image.new("RGB", (120, 140), (idx * 20, 40, 60)).save(img)
+        result, refreshed = service.add_image(img)
+        assert result.status == "added"
+        assert result.path.parent == source_dir
+        assert refreshed is False
+    assert not database.exists()
+
+    # Duplicate image is detected and does not trigger refresh.
+    dup_result, dup_refreshed = service.add_image(tmp_path / "in_0.png")
+    assert dup_result.status == "duplicate"
+    assert dup_refreshed is False
+    assert not database.exists()
+
+    # 10th distinct image triggers SQLite refresh and populates observations.sqlite.
+    tenth = tmp_path / "in_9.png"
+    Image.new("RGB", (120, 140), (200, 40, 60)).save(tenth)
+    result, refreshed = service.add_image(tenth)
+    assert result.status == "added"
+    assert refreshed is True
+    assert database.is_file()
+    with sqlite3.connect(database) as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM board_observations WHERE game_version = 'new_version'"
+        ).fetchone()[0]
+    assert count == 10
+
+    # Once model file exists, predict_image loads it and reloads on file change.
+    cells = [0] * CELL_COUNT
+    cells[0] = ITEM_CODES["crown"]
+    cells[1] = ITEM_CODES["crown"]
+    model.write_text(json.dumps({
+        "schema": 1,
+        "game_version": "new_version",
+        "model_version": "v-test",
+        "layouts": [{
+            "layout_hash": "h1",
+            "cells": cells,
+            "items": [
+                {"item_type": "crown", "row": 0, "col": 0, "rotation": 0, "occupied_cells": [(0, 0)]},
+                {"item_type": "crown", "row": 0, "col": 1, "rotation": 0, "occupied_cells": [(0, 1)]},
+            ],
+            "sources": ["001.png"],
+        }],
+    }))
+    _, _, prediction = service.predict_image(probe)
+    assert prediction["modelVersion"] == "v-test"
+    assert prediction["recommendedCells"] == [{"row": 1, "col": 2}, {"row": 3, "col": 4}]

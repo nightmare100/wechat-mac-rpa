@@ -233,11 +233,10 @@ class WeChatBot:
         if not enabled:
             return None
         from src.bot.treasure_flow import TreasureFlow
-        from src.treasure_map import TreasureMapLibrary
-        from src.treasure_map.cli import DEFAULT_CACHE_DIR, DEFAULT_LIBRARY_DIR
+        from src.treasure_map.service import NewVersionTreasureService
 
         return TreasureFlow(
-            TreasureMapLibrary(DEFAULT_LIBRARY_DIR, DEFAULT_CACHE_DIR),
+            NewVersionTreasureService(),
             self._fetch_treasure_image,
             self._send_text,
             self._send_image,

@@ -10,6 +10,7 @@ from .prediction import CELL_COUNT, CROWN, ITEM_CODES, ObservedCell
 
 _EMPTY = ITEM_CODES["empty"]
 _BOARD_MASK = (1 << CELL_COUNT) - 1
+_MIN_CONSTRAINT_CONFIDENCE = 0.8
 
 
 def _positions(mask: int):
@@ -59,9 +60,15 @@ class ConstraintSampler:
         deadline = monotonic() + timeout
         rng = np.random.default_rng(seed)
         required: dict[int, int] = defaultdict(int)
+        revealed_non_crown = 0
         for cell in observations:
-            if cell.revealed and cell.item_type is not None and cell.confidence >= 0.9:
-                required[ITEM_CODES[cell.item_type]] |= 1 << (cell.row * COLS + cell.col)
+            if not cell.revealed or cell.confidence < _MIN_CONSTRAINT_CONFIDENCE:
+                continue
+            bit = 1 << (cell.row * COLS + cell.col)
+            if cell.item_type is None:
+                revealed_non_crown |= bit
+            else:
+                required[ITEM_CODES[cell.item_type]] |= bit
         fixed = sum(required.values())
         allowed = {
             code: tuple(mask for mask in options if mask & (fixed ^ required[code]) == 0)
@@ -69,6 +76,7 @@ class ConstraintSampler:
         }
         required_crowns = required[CROWN]
         forced_empty = required[_EMPTY]
+        forbidden_crowns = forced_empty | revealed_non_crown
 
         compatible = np.ones(len(self.reference), dtype=bool)
         for code, mask in required.items():
@@ -78,30 +86,33 @@ class ConstraintSampler:
                 else:
                     compatible &= self.reference[:, cell] == code
         seeds = []
+        required_crown_count = required_crowns.bit_count()
         for record in self.reference[compatible]:
             free = sum(1 << int(cell) for cell in np.flatnonzero((record == CROWN) | (record == _EMPTY)))
-            seeds.append((free, int(np.count_nonzero(record == CROWN))))
+            crown_count = int(np.count_nonzero(record == CROWN))
+            unknown_mask = free & ~forbidden_crowns & ~required_crowns
+            remaining = crown_count - required_crown_count
+            if 0 <= remaining <= unknown_mask.bit_count():
+                seeds.append((unknown_mask, remaining))
 
         crown_counts = np.zeros(CELL_COUNT)
         distinct = set()
         samples = 0
         while samples < limit and monotonic() < deadline:
             if seeds:
-                free, crown_count = seeds[int(rng.integers(len(seeds)))]
+                unknown_mask, remaining = seeds[int(rng.integers(len(seeds)))]
             else:
                 inventory = dict(self.inventories[rng.choice(len(self.inventories), p=self.inventory_weights)])
                 crown_count = inventory.pop(CROWN, 0)
                 occupied = _pack(inventory, required, allowed, rng, deadline, forced_empty | required_crowns)
                 if occupied is None:
                     continue
-                free = _BOARD_MASK ^ occupied
-                free |= required_crowns
-            unknown = np.array(list(_positions(free & ~forced_empty & ~required_crowns)), dtype=int)
-            remaining = crown_count - required_crowns.bit_count()
-            if not 0 <= remaining <= len(unknown):
-                if not seeds:
+                free = (_BOARD_MASK ^ occupied) | required_crowns
+                unknown_mask = free & ~forbidden_crowns & ~required_crowns
+                remaining = crown_count - required_crown_count
+                if not 0 <= remaining <= unknown_mask.bit_count():
                     continue
-                return None
+            unknown = np.array(list(_positions(unknown_mask)), dtype=int)
             weights = np.maximum(prior[unknown], 1e-6)
             drawn = rng.choice(unknown, remaining, replace=False, p=weights / weights.sum()) if remaining else ()
             crown_cells = tuple(sorted([*_positions(required_crowns), *(int(cell) for cell in drawn)]))

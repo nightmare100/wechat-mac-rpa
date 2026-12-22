@@ -100,3 +100,69 @@ def test_api_validates_images_and_uses_board_only_preview(tmp_path, monkeypatch)
         {"row": 0, "col": 0, "revealed": False, "itemType": "crown"},
     ]})
     assert bad.json()["detail"]["code"] == "INCONSISTENT_OBSERVATION"
+
+
+def test_revealed_unknown_cells_supply_negative_crown_evidence_and_preserve_conflicts():
+    board = StructuredBoard(
+        Board(0, 0, 100, 120),
+        (ItemPlacement("crown", 0, 0, 0, ((0, 0),), 0.01),),
+        ((0, 2),),
+        ((0, 3),),
+    )
+    by_coord = {(cell.row, cell.col): cell for cell in board.observations()}
+    assert by_coord[(0, 0)].confidence == 0.95
+    assert by_coord[(0, 1)].item_type is None and by_coord[(0, 1)].confidence == 0.80
+    assert by_coord[(0, 3)].item_type is None and by_coord[(0, 3)].confidence == 0.0
+
+    index = _index()
+    # Cell (0, 0) has crowns in records 0, 1, 2 and no crown in records 3, 4.
+    # Marking (0, 0) as revealed unknown (not a crown) should shift weight away from records 0..2.
+    result = index.predict([ObservedCell(0, 0, True, None, 0.80)])
+    assert result["matchedMapCount"] == 5
+    assert result["recommendedCells"][0] in ({"row": 0, "col": 3}, {"row": 0, "col": 4})
+
+
+def test_sampler_uses_recognized_item_confidence_and_skips_infeasible_seeds():
+    # Two seeds: first has only 1 free cell left once (0, 1) is forbidden, second has plenty.
+    crowded = _record("crowded", (0, 1), sword_at=4)
+    for cell in range(2, CELL_COUNT):
+        if cell != 4:
+            crowded["cells"][cell] = ITEM_CODES["sword"]
+    spacious = _record("spacious", (0, 1), sword_at=4)
+    sampler = ConstraintSampler([crowded, spacious])
+    observations = (
+        ObservedCell(0, 4, True, "sword", 0.80),
+        ObservedCell(0, 0, True, None, 0.80),
+        ObservedCell(0, 1, True, None, 0.80),
+    )
+    result = sampler.sample(observations, np.full(CELL_COUNT, 2 / CELL_COUNT), limit=40, timeout=0.5)
+    assert result is not None and result.samples == 40
+    assert result.probabilities[0] == 0 and result.probabilities[1] == 0 and result.probabilities[4] == 0
+
+
+def test_zero_remaining_digs_skips_ig_and_rollout_and_constraints_bypass_cache():
+    index = _index()
+    one_dig, probs_one = index.estimate(
+        [ObservedCell(0, 0, True, "crown")], remaining_digs=1, information_weight=0.5, rollout=True
+    )
+    zero_dig, probs_zero = index.estimate(
+        [ObservedCell(0, 0, True, "crown")], remaining_digs=0, information_weight=0.5, rollout=True
+    )
+    assert zero_dig["recommendedCells"] == []
+    assert np.allclose(probs_one, probs_zero)
+    for cell_one, cell_zero in zip(one_dig["cells"], zero_dig["cells"]):
+        assert cell_one["recommendScore"] == cell_zero["recommendScore"]
+
+    calls = 0
+
+    class FakeIndex:
+        def predict(self, observations, remaining_digs, *, use_constraints=False):
+            nonlocal calls
+            calls += 1
+            return {"calls": calls, "use_constraints": use_constraints}
+
+    fake = FakeIndex()
+    assert server._predict(fake, (), None, use_constraints=True)["calls"] == 1
+    assert server._predict(fake, (), None, use_constraints=True)["calls"] == 2
+    assert server._predict(fake, (), None, use_constraints=False)["calls"] == 3
+    assert server._predict(fake, (), None, use_constraints=False)["calls"] == 3

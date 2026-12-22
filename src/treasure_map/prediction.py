@@ -86,7 +86,13 @@ class PredictionIndex:
         weights = self.weights.copy()
         evidence = False
         for cell, observation in given.items():
-            if observation.item_type is None or observation.confidence == 0:
+            if not observation.revealed or observation.confidence == 0:
+                continue
+            confidence = observation.confidence
+            if observation.item_type is None:
+                evidence = True
+                mismatch = self.crowns[:, cell]
+                weights[mismatch] *= 0.0 if confidence >= 0.9 else 1.0 - confidence
                 continue
             code = ITEM_CODES[observation.item_type]
             matching = self._by_cell[code][:, cell]
@@ -99,7 +105,6 @@ class PredictionIndex:
                 continue
             evidence = True
             mismatch = known & ~matching
-            confidence = observation.confidence
             weights[mismatch] *= 0.0 if confidence >= 0.9 else 1.0 - confidence
 
         warnings = ["当前样本仅支持相对排序，格子概率有待独立校准。"]
@@ -141,10 +146,11 @@ class PredictionIndex:
         sufficient_crowns = self.crown_count is not None and seen_crowns == self.crown_count
         available = set(range(CELL_COUNT)) - revealed
         scores = probabilities.copy()
-        if info is not None and remaining_digs != 1:
-            scores += information_weight * info
+        if info is not None and (remaining_digs is None or remaining_digs > 1):
             if rollout and len(available) > 1:
-                scores = self._two_dig_scores(scores, weights, available)
+                scores = self._two_dig_scores(probabilities, weights, available)
+            if information_weight:
+                scores += information_weight * info
         order = [] if sufficient_crowns else sorted(available, key=lambda cell: (-scores[cell], cell))
         recommendation_count = min(3, remaining_digs) if remaining_digs is not None else 3
         cells = []

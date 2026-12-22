@@ -70,11 +70,13 @@ class StructuredBoard:
     def observations(self) -> tuple[ObservedCell, ...]:
         output = []
         known_covers = set(self.cover_candidates)
+        conflicts = set(self.conflicts)
         for cell, code in enumerate(self.matrix(complete=self.complete)):
             row, col = divmod(cell, COLS)
             if code == UNKNOWN:
                 if known_covers and (row, col) not in known_covers:
-                    output.append(ObservedCell(row, col, True, confidence=0.0))
+                    confidence = 0.0 if (row, col) in conflicts else 0.80
+                    output.append(ObservedCell(row, col, True, confidence=confidence))
                 continue
             output.append(ObservedCell(row, col, True, ITEM_TYPES[code], 0.95 if code == ITEM_CODES["crown"] else 0.80))
         return tuple(output)

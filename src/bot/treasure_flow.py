@@ -9,16 +9,15 @@ from time import monotonic
 
 from src.models.base import ActionResult, ChatMessage, SenderType
 from src.treasure_map.models import CoverTemplateError, CoveredTreasureMapError, TreasureMapError
-from src.treasure_map.overlay import render_match_image
+from src.treasure_map.overlay import render_prediction_image
 from src.utils.chat_utils import _normalize_chat_name
 
 _LOG = logging.getLogger(__name__)
 _UPLOAD_GRACE_SECONDS = 120
-COMMANDS = {"藏宝图鉴别": "match", "藏宝图添加": "add"}
+COMMANDS = {"藏宝图预测": "predict", "藏宝图添加": "add"}
 IMAGE_SLOTS = 3
-MIN_CLOSEST_MATCH_PERCENT = 70
 _ACK = {
-    "match": "收到，请发送接下来的 3 张藏宝图",
+    "predict": "收到，请发送接下来的 3 张藏宝图（建议发原图）",
     "add": "收到，请发送接下来的 3 张要收录的藏宝图",
 }
 
@@ -52,9 +51,26 @@ def _command(message: ChatMessage) -> str | None:
     return COMMANDS.get(body)
 
 
+def _format_prediction_reply(board, prediction: dict) -> str:
+    recommended = prediction.get("recommendedCells") or []
+    if not recommended:
+        return "当前没有可推荐的格子"
+    coords = "  ".join(
+        f"{idx + 1}. 第{item['row'] + 1}行第{item['col'] + 1}列"
+        for idx, item in enumerate(recommended)
+    )
+    if prediction.get("method") == "historical_conditional":
+        detail = f"历史条件匹配（相符布局 {prediction.get('matchedMapCount', 0)} 组）"
+    else:
+        detail = "相符布局不足，按位置先验排序"
+    if board.conflicts or (not board.cover_candidates and not board.complete):
+        detail += "；部分格子识别有冲突，建议发原图"
+    return f"推荐挖掘：{coords}\n{detail}"
+
+
 class TreasureFlow:
-    def __init__(self, library, fetch_image, send_text, send_image, mark_replied):
-        self.library = library
+    def __init__(self, service, fetch_image, send_text, send_image, mark_replied):
+        self.service = service
         self.fetch_image = fetch_image
         self.send_text = send_text
         self.send_image = send_image
@@ -95,8 +111,8 @@ class TreasureFlow:
             if path is None:
                 reply = "这张图片读不到"
                 sent = self._deliver_text(chat_name, reply)
-            elif session.mode == "match":
-                reply, sent = self._match(chat_name, path)
+            elif session.mode == "predict":
+                reply, sent = self._predict(chat_name, path)
             else:
                 reply, sent = self._add(chat_name, path)
         finally:
@@ -108,55 +124,58 @@ class TreasureFlow:
         session.remaining -= 1
         return True
 
-    def _match(self, chat_name: str, path) -> tuple[str, bool]:
+    def _predict(self, chat_name: str, path: Path) -> tuple[str, bool]:
         try:
-            result = self.library.match(path)
+            pixels, board, prediction = self.service.predict_image(path)
         except CoverTemplateError as exc:
             reply = str(exc)
             return reply, self._deliver_text(chat_name, reply)
-        except TreasureMapError:
-            reply = "这张藏宝图处理失败"
+        except TreasureMapError as exc:
+            message = str(exc)
+            reply = message if "build-model" in message else f"{message}（建议发原图重试）"
             return reply, self._deliver_text(chat_name, reply)
-        if result.status == "found" and result.path is not None:
-            return self._deliver_match_image(chat_name, result.path, "匹配成功")
-        # 逐格比较中，inliers 是吻合格数，good_matches 是已翻开格数。
-        similarity = result.similarity
-        if result.path is None or similarity is None or similarity.good_matches <= 0:
-            return "未匹配成功", self._deliver_text(chat_name, "未匹配成功")
-        matched = similarity.inliers
-        opened = similarity.good_matches
-        if matched * 100 <= opened * MIN_CLOSEST_MATCH_PERCENT:
-            return "未匹配成功", self._deliver_text(chat_name, "未匹配成功")
-        percent = f"{matched / opened * 100:.1f}".removesuffix(".0")
-        note = f"相似匹配（匹配 {matched}/{opened} 格，{percent}%）"
-        if not self._deliver_text(chat_name, note):
-            return note, False
-        return self._deliver_match_image(chat_name, result.path, note)
 
-    def _add(self, chat_name: str, path) -> tuple[str, bool]:
+        reply = _format_prediction_reply(board, prediction)
+        if not self._deliver_text(chat_name, reply):
+            return reply, False
+        if not (prediction.get("recommendedCells") or []):
+            return reply, True
+        return self._deliver_prediction_image(chat_name, pixels, board, prediction, reply)
+
+    def _add(self, chat_name: str, path: Path) -> tuple[str, bool]:
         try:
-            result = self.library.add(path)
+            if hasattr(self.service, "add_image"):
+                result, refreshed = self.service.add_image(path)
+            else:
+                result, refreshed = self.service.add(path), False
         except (CoveredTreasureMapError, CoverTemplateError) as exc:
             reply = str(exc)
             return reply, self._deliver_text(chat_name, reply)
         except TreasureMapError:
             reply = "这张藏宝图处理失败"
             return reply, self._deliver_text(chat_name, reply)
-        reply = "已重复" if result.status == "duplicate" else "已加入"
+        if result.status == "duplicate":
+            reply = "已重复"
+        elif refreshed:
+            reply = "已加入（新增满 10 张，已触发 SQLite 采样数据更新）"
+        else:
+            reply = "已加入"
         return reply, self._deliver_text(chat_name, reply)
 
     def _deliver_text(self, chat_name: str, text: str) -> bool:
         return _delivered(self.send_text(chat_name, text))
 
-    def _deliver_match_image(self, chat_name: str, image_path: Path, reply: str) -> tuple[str, bool]:
+    def _deliver_prediction_image(
+        self, chat_name: str, pixels, board, prediction: dict, reply: str
+    ) -> tuple[str, bool]:
         try:
             folder = TemporaryDirectory(prefix="treasure-map-")
-            target = Path(folder.name) / "藏宝图.png"
-            render_match_image(image_path, target, cover_dir=self.library.cover_dir)
+            target = Path(folder.name) / "藏宝图预测.png"
+            render_prediction_image(pixels, board, prediction, target)
         except (OSError, TreasureMapError):
-            _LOG.exception("藏宝图回图生成失败")
-            reply = "藏宝图回图生成失败"
-            return reply, self._deliver_text(chat_name, reply)
+            _LOG.exception("藏宝图预测回图生成失败")
+            fallback = "藏宝图预测回图生成失败"
+            return fallback, self._deliver_text(chat_name, fallback)
         try:
             return reply, _delivered(self.send_image(chat_name, target))
         finally:

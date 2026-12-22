@@ -91,11 +91,19 @@ def _decode(payload: bytes) -> Image.Image:
 
 
 @lru_cache(maxsize=128)
+def _predict_cached(
+    index: PredictionIndex, observations: tuple[ObservedCell, ...], remaining_digs: int | None,
+) -> dict:
+    return index.predict(observations, remaining_digs, use_constraints=False)
+
+
 def _predict(
     index: PredictionIndex, observations: tuple[ObservedCell, ...], remaining_digs: int | None,
     use_constraints: bool = False,
 ) -> dict:
-    return index.predict(observations, remaining_digs, use_constraints=use_constraints)
+    if use_constraints:
+        return index.predict(observations, remaining_digs, use_constraints=True)
+    return _predict_cached(index, observations, remaining_digs)
 
 
 def _image_prediction(
