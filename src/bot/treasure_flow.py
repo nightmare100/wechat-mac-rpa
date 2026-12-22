@@ -16,9 +16,14 @@ _LOG = logging.getLogger(__name__)
 _UPLOAD_GRACE_SECONDS = 120
 COMMANDS = {"藏宝图预测": "predict", "藏宝图添加": "add"}
 IMAGE_SLOTS = 3
+ADD_IMAGE_SLOTS = 5
+_SLOTS = {
+    "predict": IMAGE_SLOTS,
+    "add": ADD_IMAGE_SLOTS,
+}
 _ACK = {
-    "predict": "收到，请发送接下来的 3 张藏宝图（建议发原图）",
-    "add": "收到，请发送接下来的 3 张要收录的藏宝图",
+    "predict": f"收到，请发送接下来的 {IMAGE_SLOTS} 张藏宝图（建议发原图）",
+    "add": f"收到，请发送接下来的 {ADD_IMAGE_SLOTS} 张要收录的藏宝图",
 }
 
 
@@ -88,7 +93,7 @@ class TreasureFlow:
             command = _command(message)
             key = _person(chat_name, message)
             if command:
-                self.sessions[key] = _Session(command, IMAGE_SLOTS, _stamp(message))
+                self.sessions[key] = _Session(command, _SLOTS[command], _stamp(message))
                 if not self._deliver_text(chat_name, _ACK[command]):
                     return True
                 self.mark_replied(chat_name, message, _ACK[command])

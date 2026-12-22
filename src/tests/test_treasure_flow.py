@@ -141,9 +141,21 @@ def test_two_users_keep_separate_counts(tmp_path):
     ])
     assert service.calls == [("add", "3.png"), ("predict", "4.png")]
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 2
-    assert flow.sessions[("room@chatroom", "wx_b")].remaining == 2
+    assert flow.sessions[("room@chatroom", "wx_b")].remaining == 4
     assert flow.sessions[("room@chatroom", "wx_a")].mode == "predict"
     assert flow.sessions[("room@chatroom", "wx_b")].mode == "add"
+
+
+def test_add_takes_the_next_five_images_and_stops(tmp_path):
+    service = FakeService()
+    flow, sent, marked = harness(tmp_path, service)
+    messages = [message(1, "藏宝图添加")] + [message(i, kind="image") for i in range(2, 8)]
+
+    assert flow.handle("群", messages[:6])
+    assert flow.handle("群", messages[6:]) is False
+    assert service.calls == [("add", f"{i}.png") for i in range(2, 7)]
+    assert sent[0][2] == "收到，请发送接下来的 5 张要收录的藏宝图"
+    assert [item[0] for item in marked] == [1, 2, 3, 4, 5, 6]
 
 
 def test_images_before_the_command_and_stickers_do_not_count(tmp_path):
