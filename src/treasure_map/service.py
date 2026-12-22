@@ -66,11 +66,18 @@ class NewVersionTreasureService:
                 self._index_stamp = stamp
             return self._index
 
-    def predict_image(self, image_path: Path) -> tuple[np.ndarray, StructuredBoard, dict]:
+    def predict_image(
+        self, image_path: Path, *, remaining_digs: int | None = None
+    ) -> tuple[np.ndarray, StructuredBoard, dict]:
         index = self._get_index()
         pixels = read_rgb(Path(image_path))
         board = self._get_recognizer().recognize(pixels)
-        prediction = index.predict(board.observations())
+        prediction = index.predict(
+            board.observations(),
+            remaining_digs=remaining_digs,
+            use_constraints=True,
+            rollout=True,
+        )
         return pixels, board, prediction
 
     def add_image(self, image_path: Path) -> tuple[AddResult, bool]:

@@ -63,8 +63,8 @@ class FakeService:
         self.add_result = add_result or AddResult("added", Path("images/new_version/new.png"))
         self.refreshed = refreshed
 
-    def predict_image(self, path):
-        self.calls.append(("predict", Path(path).name))
+    def predict_image(self, path, *, remaining_digs=None):
+        self.calls.append(("predict", Path(path).name) if remaining_digs is None else ("predict", Path(path).name, remaining_digs))
         return self.pixels, self.board, self.prediction
 
     def add_image(self, path):
@@ -122,11 +122,10 @@ def test_predict_takes_the_next_three_images_and_stops(tmp_path):
     assert flow.handle("群", messages[:4])
     assert flow.handle("群", messages[4:]) is False
     assert service.calls == [("predict", "2.png"), ("predict", "3.png"), ("predict", "4.png")]
-    assert [item[0] for item in sent] == ["text", "text", "image", "text", "image", "text", "image"]
-    assert sent[0][2] == "收到，请发送接下来的 3 张藏宝图（建议发原图）"
-    assert "1. 第2行第3列" in sent[1][2]
-    assert "2. 第4行第5列" in sent[1][2]
-    assert "历史条件匹配（相符布局 5 组）" in sent[1][2]
+    assert [item[0] for item in sent] == ["text", "image", "text", "image", "text", "image"]
+    assert "1. 第2行第3列" in sent[0][2]
+    assert "2. 第4行第5列" in sent[0][2]
+    assert "历史条件匹配（相符布局 5 组）" in sent[0][2]
     assert [item[0] for item in marked] == [1, 2, 3, 4]
 
 
@@ -154,8 +153,36 @@ def test_add_takes_the_next_five_images_and_stops(tmp_path):
     assert flow.handle("群", messages[:6])
     assert flow.handle("群", messages[6:]) is False
     assert service.calls == [("add", f"{i}.png") for i in range(2, 7)]
-    assert sent[0][2] == "收到，请发送接下来的 5 张要收录的藏宝图"
+    assert sent == [
+        ("text", "群", "已加入 5 张藏宝图"),
+    ]
     assert [item[0] for item in marked] == [1, 2, 3, 4, 5, 6]
+
+
+def test_add_batch_sends_single_mixed_summary(tmp_path, monkeypatch):
+    service = FakeService()
+    outcomes = iter([
+        (AddResult("added", Path("1.png")), False),
+        (AddResult("duplicate", Path("2.png")), False),
+        CoveredTreasureMapError("该藏宝图未全开，不予收录"),
+        (AddResult("added", Path("4.png")), True),
+    ])
+
+    def fake_add(path):
+        item = next(outcomes)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(service, "add_image", fake_add)
+    flow, sent, marked = harness(tmp_path, service)
+    flow.handle("群", [message(1, "藏宝图添加")] + [message(i, kind="image") for i in range(2, 6)])
+
+    assert sent == [
+        ("text", "群", "处理完成（共 4 张）：已加入 2 张藏宝图，已重复 1 张，未全开 1 张（新增满 10 张，已触发 SQLite 采样数据更新）"),
+    ]
+    assert [item[0] for item in marked] == [1, 2, 3, 4, 5]
+    assert flow.sessions[("room@chatroom", "wx_a")].remaining == 1
 
 
 def test_images_before_the_command_and_stickers_do_not_count(tmp_path):
@@ -192,10 +219,10 @@ def test_predict_renders_annotated_board_and_cleans_up_after_two_minutes(tmp_pat
     flow, sent, _ = harness(tmp_path, service)
 
     flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
-    assert "按位置先验排序" in sent[1][2]
-    assert "建议发原图" in sent[1][2]
-    assert sent[2][:2] == ("image", "群")
-    reply_path = Path(sent[2][2])
+    assert "按位置先验排序" in sent[0][2]
+    assert "建议发原图" in sent[0][2]
+    assert sent[1][:2] == ("image", "群")
+    reply_path = Path(sent[1][2])
     with Image.open(reply_path) as output:
         assert output.width > 200 and output.height > 240
     now = 119
@@ -210,7 +237,7 @@ def test_predict_with_no_recommendations_sends_only_text(tmp_path):
     service = FakeService(prediction=_sample_prediction(recommended=[]))
     flow, sent, marked = harness(tmp_path, service)
     flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
-    assert sent[1:] == [("text", "群", "当前没有可推荐的格子")]
+    assert sent == [("text", "群", "当前没有可推荐的格子")]
     assert marked[1] == (2, "当前没有可推荐的格子")
 
 
@@ -219,19 +246,31 @@ def test_predict_error_reports_friendly_message(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "predict_image", lambda _: (_ for _ in ()).throw(TreasureMapError("皇冠位置不足")))
     flow, sent, _ = harness(tmp_path, service)
     flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
-    assert sent[1:] == [("text", "群", "皇冠位置不足（建议发原图重试）")]
+    assert sent == [("text", "群", "皇冠位置不足（建议发原图重试）")]
+
+
+def test_predict_command_supports_optional_remaining_digs(tmp_path):
+    service = FakeService()
+    flow, sent, _ = harness(tmp_path, service)
+    flow.handle("群", [message(1, "藏宝图预测 8"), message(2, kind="image")])
+    assert service.calls == [("predict", "2.png", 8)]
+    assert "剩余 8 刀（多步前瞻）" in sent[0][2]
+
+    flow.handle("群", [message(3, "藏宝图预测1"), message(4, kind="image")])
+    assert service.calls[-1] == ("predict", "4.png", 1)
+    assert "剩余 1 刀（单步最高概率）" in sent[2][2]
 
 
 def test_add_reports_duplicate_refresh_and_covered_rejection(tmp_path, monkeypatch):
     dup = FakeService(add_result=AddResult("duplicate", Path("images/new_version/old.png")))
     flow, sent, _ = harness(tmp_path, dup)
     flow.handle("群", [message(1, "藏宝图添加"), message(2, kind="image")])
-    assert sent[1:] == [("text", "群", "已重复")]
+    assert sent == [("text", "群", "已重复")]
 
     refreshed = FakeService(refreshed=True)
     flow, sent, _ = harness(tmp_path, refreshed)
     flow.handle("群", [message(1, "藏宝图添加"), message(2, kind="image")])
-    assert sent[1:] == [("text", "群", "已加入（新增满 10 张，已触发 SQLite 采样数据更新）")]
+    assert sent == [("text", "群", "已加入 1 张藏宝图（新增满 10 张，已触发 SQLite 采样数据更新）")]
 
     covered = FakeService()
     monkeypatch.setattr(
@@ -239,7 +278,7 @@ def test_add_reports_duplicate_refresh_and_covered_rejection(tmp_path, monkeypat
     )
     flow, sent, marked = harness(tmp_path, covered)
     flow.handle("群", [message(1, "藏宝图添加"), message(2, kind="image")])
-    assert sent[1:] == [("text", "群", "该藏宝图未全开，不予收录")]
+    assert sent == [("text", "群", "该藏宝图未全开，不予收录")]
     assert marked[1] == (2, "该藏宝图未全开，不予收录")
 
 
@@ -248,7 +287,7 @@ def test_failed_send_keeps_the_image_for_the_next_turn(tmp_path):
     flow, _, marked = harness(tmp_path, service)
     flow.send_image = lambda chat, path: ActionResult(success=False, error="发送失败")
     flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
-    assert marked == [(1, "收到，请发送接下来的 3 张藏宝图（建议发原图）")]
+    assert marked == [(1, "")]
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 3
     flow.send_image = lambda chat, path: ActionResult(success=True)
     flow.handle("群", [message(2, kind="image")])

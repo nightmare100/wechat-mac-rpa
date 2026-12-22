@@ -54,8 +54,8 @@ class ConstraintSampler:
             }))
 
     def sample(
-        self, observations: tuple[ObservedCell, ...], prior: np.ndarray, *,
-        seed: int = 0, limit: int = 1000, timeout: float = 0.025,
+        self, observations: tuple[ObservedCell, ...], prior: np.ndarray | None = None, *,
+        seed: int = 0, limit: int = 1000, timeout: float = 0.060,
     ) -> ConstraintResult | None:
         deadline = monotonic() + timeout
         rng = np.random.default_rng(seed)
@@ -113,8 +113,7 @@ class ConstraintSampler:
                 if not 0 <= remaining <= unknown_mask.bit_count():
                     continue
             unknown = np.array(list(_positions(unknown_mask)), dtype=int)
-            weights = np.maximum(prior[unknown], 1e-6)
-            drawn = rng.choice(unknown, remaining, replace=False, p=weights / weights.sum()) if remaining else ()
+            drawn = rng.choice(unknown, remaining, replace=False) if remaining else ()
             crown_cells = tuple(sorted([*_positions(required_crowns), *(int(cell) for cell in drawn)]))
             crown_counts[list(crown_cells)] += 1
             distinct.add(crown_cells)

@@ -41,6 +41,7 @@ class ObservationRequest(BaseModel):
     remainingDigs: int | None = Field(default=None, ge=0, le=CELL_COUNT)
     gameVersion: str = GAME_VERSION
     experimentalConstraints: bool = False
+    multiStepStrategy: bool = True
 
 
 def _error(status: int, code: str, message: str) -> HTTPException:
@@ -93,21 +94,23 @@ def _decode(payload: bytes) -> Image.Image:
 @lru_cache(maxsize=128)
 def _predict_cached(
     index: PredictionIndex, observations: tuple[ObservedCell, ...], remaining_digs: int | None,
+    rollout: bool = False,
 ) -> dict:
-    return index.predict(observations, remaining_digs, use_constraints=False)
+    return index.predict(observations, remaining_digs, use_constraints=False, rollout=rollout)
 
 
 def _predict(
     index: PredictionIndex, observations: tuple[ObservedCell, ...], remaining_digs: int | None,
-    use_constraints: bool = False,
+    use_constraints: bool = False, rollout: bool = False,
 ) -> dict:
     if use_constraints:
-        return index.predict(observations, remaining_digs, use_constraints=True)
-    return _predict_cached(index, observations, remaining_digs)
+        return index.predict(observations, remaining_digs, use_constraints=True, rollout=rollout)
+    return _predict_cached(index, observations, remaining_digs, rollout)
 
 
 def _image_prediction(
-    payload: bytes, index: PredictionIndex, remaining_digs: int | None, use_constraints: bool
+    payload: bytes, index: PredictionIndex, remaining_digs: int | None,
+    use_constraints: bool, rollout: bool = True,
 ) -> dict:
     image = _decode(payload)
     try:
@@ -117,7 +120,7 @@ def _image_prediction(
 
     observations = board.observations()
     try:
-        result = _predict(index, observations, remaining_digs, use_constraints)
+        result = _predict(index, observations, remaining_digs, use_constraints, rollout)
     except TreasureMapError as exc:
         raise _error(422, "LOW_RECOGNITION_CONFIDENCE", f"{exc}。可改用手动标注。") from exc
     warnings = list(result["warnings"])
@@ -157,6 +160,7 @@ def create_app(model: Path = DEFAULT_MODEL) -> FastAPI:
         remainingDigs: Annotated[int | None, Form(ge=0, le=CELL_COUNT)] = None,
         gameVersion: Annotated[str, Form()] = GAME_VERSION,
         experimentalConstraints: Annotated[bool, Form()] = False,
+        multiStepStrategy: Annotated[bool, Form()] = True,
     ):
         started = perf_counter()
         try:
@@ -165,7 +169,9 @@ def create_app(model: Path = DEFAULT_MODEL) -> FastAPI:
             if len(payload) > _MAX_UPLOAD_BYTES:
                 raise _error(413, "IMAGE_TOO_LARGE", "截图大小超出 12 MB。")
             index = _index(model)
-            result = await run_in_threadpool(_image_prediction, payload, index, remainingDigs, experimentalConstraints)
+            result = await run_in_threadpool(
+                _image_prediction, payload, index, remainingDigs, experimentalConstraints, multiStepStrategy
+            )
             _log_prediction(result, started)
             return result
         finally:
@@ -183,7 +189,10 @@ def create_app(model: Path = DEFAULT_MODEL) -> FastAPI:
             key=lambda cell: (cell.row, cell.col),
         ))
         try:
-            result = _predict(_index(model), observations, request.remainingDigs, request.experimentalConstraints)
+            result = _predict(
+                _index(model), observations, request.remainingDigs,
+                request.experimentalConstraints, request.multiStepStrategy,
+            )
         except TreasureMapError as exc:
             raise _error(422, "INCONSISTENT_OBSERVATION", str(exc)) from exc
         _log_prediction(result, started)

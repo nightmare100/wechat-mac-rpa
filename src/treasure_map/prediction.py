@@ -17,6 +17,7 @@ CROWN = ITEM_CODES["crown"]
 UNKNOWN = -1
 MIN_CONDITIONAL_ESS = 3.0
 PRIOR_STRENGTH = 10.0
+CONSTRAINT_BLEND_WEIGHT = 0.3
 
 
 @dataclass(frozen=True)
@@ -131,9 +132,12 @@ class PredictionIndex:
                 if evidence and use_constraints and self.sampler else None
             )
             if sampled is not None:
-                probabilities = (sampled.probabilities + self.prior) / 2
+                probabilities = (
+                    CONSTRAINT_BLEND_WEIGHT * sampled.probabilities
+                    + (1.0 - CONSTRAINT_BLEND_WEIGHT) * self.prior
+                )
                 method = "experimental_constraints"
-                warnings.append(f"使用了 {sampled.distinct} 种不同的约束皇冠组合，结果仅供实验对照。")
+                warnings.append(f"使用了 {sampled.distinct} 种不同的约束皇冠组合。")
             elif evidence:
                 warnings.append("相符的历史布局太少，使用该版本的总体位置排序。")
 
@@ -199,9 +203,9 @@ class PredictionIndex:
 
     def predict(
         self, observations: Iterable[ObservedCell], remaining_digs: int | None = None, *,
-        use_constraints: bool = False,
+        use_constraints: bool = False, rollout: bool = False,
     ) -> dict:
         prediction, _ = self.estimate(
-            observations, remaining_digs, use_constraints=use_constraints
+            observations, remaining_digs, use_constraints=use_constraints, rollout=rollout
         )
         return prediction

@@ -156,13 +156,28 @@ def test_zero_remaining_digs_skips_ig_and_rollout_and_constraints_bypass_cache()
     calls = 0
 
     class FakeIndex:
-        def predict(self, observations, remaining_digs, *, use_constraints=False):
+        def predict(self, observations, remaining_digs, *, use_constraints=False, rollout=False):
             nonlocal calls
             calls += 1
-            return {"calls": calls, "use_constraints": use_constraints}
+            return {"calls": calls, "use_constraints": use_constraints, "rollout": rollout}
 
     fake = FakeIndex()
-    assert server._predict(fake, (), None, use_constraints=True)["calls"] == 1
-    assert server._predict(fake, (), None, use_constraints=True)["calls"] == 2
-    assert server._predict(fake, (), None, use_constraints=False)["calls"] == 3
-    assert server._predict(fake, (), None, use_constraints=False)["calls"] == 3
+    assert server._predict(fake, (), None, use_constraints=True, rollout=True)["calls"] == 1
+    assert server._predict(fake, (), None, use_constraints=True, rollout=True)["calls"] == 2
+    assert server._predict(fake, (), None, use_constraints=False, rollout=True)["calls"] == 3
+    assert server._predict(fake, (), None, use_constraints=False, rollout=True)["calls"] == 3
+
+
+def test_structured_board_emits_confirmed_empty_cells_with_high_confidence():
+    board = StructuredBoard(
+        Board(0, 0, 100, 120),
+        (ItemPlacement("crown", 0, 0, 0, ((0, 0),), 0.01),),
+        ((0, 3),),
+        (),
+        empty_cells=((0, 1),),
+    )
+    by_coord = {(cell.row, cell.col): cell for cell in board.observations()}
+    assert by_coord[(0, 0)].item_type == "crown" and by_coord[(0, 0)].confidence == 0.95
+    assert by_coord[(0, 1)].item_type == "empty" and by_coord[(0, 1)].confidence == 0.90
+    assert by_coord[(0, 2)].item_type is None and by_coord[(0, 2)].confidence == 0.80
+    assert (0, 3) not in by_coord

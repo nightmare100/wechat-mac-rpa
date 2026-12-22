@@ -21,10 +21,6 @@ _SLOTS = {
     "predict": IMAGE_SLOTS,
     "add": ADD_IMAGE_SLOTS,
 }
-_ACK = {
-    "predict": f"收到，请发送接下来的 {IMAGE_SLOTS} 张藏宝图（建议发原图）",
-    "add": f"收到，请发送接下来的 {ADD_IMAGE_SLOTS} 张要收录的藏宝图",
-}
 
 
 @dataclass
@@ -32,6 +28,7 @@ class _Session:
     mode: str
     remaining: int
     after: tuple[int, int]
+    remaining_digs: int | None = None
 
 
 def _delivered(result: ActionResult) -> bool:
@@ -48,15 +45,22 @@ def _person(chat_name: str, message: ChatMessage) -> tuple[str, str]:
     return (chat, sender)
 
 
-def _command(message: ChatMessage) -> str | None:
+def _command(message: ChatMessage) -> tuple[str, int | None] | None:
     if message.sender_type != SenderType.OTHER or message.message_type not in ("text", ""):
         return None
     body = re.sub(r"@[^\s\u2005]+", "", message.text or "")
     body = re.sub(r"\s+", "", body)
-    return COMMANDS.get(body)
+    if body in COMMANDS:
+        return COMMANDS[body], None
+    matched = re.fullmatch(r"藏宝图预测(\d{1,3})", body)
+    if matched:
+        digs = int(matched.group(1))
+        if 1 <= digs <= 120:
+            return "predict", digs
+    return None
 
 
-def _format_prediction_reply(board, prediction: dict) -> str:
+def _format_prediction_reply(board, prediction: dict, remaining_digs: int | None = None) -> str:
     recommended = prediction.get("recommendedCells") or []
     if not recommended:
         return "当前没有可推荐的格子"
@@ -66,11 +70,50 @@ def _format_prediction_reply(board, prediction: dict) -> str:
     )
     if prediction.get("method") == "historical_conditional":
         detail = f"历史条件匹配（相符布局 {prediction.get('matchedMapCount', 0)} 组）"
+    elif prediction.get("method") == "experimental_constraints":
+        detail = "空间约束推理（结合已翻开物品与空格）"
     else:
         detail = "相符布局不足，按位置先验排序"
+    if remaining_digs == 1:
+        detail += "；剩余 1 刀（单步最高概率）"
+    elif remaining_digs is not None and remaining_digs > 1:
+        detail += f"；剩余 {remaining_digs} 刀（多步前瞻）"
     if board.conflicts or (not board.cover_candidates and not board.complete):
         detail += "；部分格子识别有冲突，建议发原图"
     return f"推荐挖掘：{coords}\n{detail}"
+
+
+@dataclass
+class _AddOutcome:
+    message: ChatMessage
+    kind: str  # "added" | "duplicate" | "covered" | "error" | "unreadable"
+    detail: str
+    refreshed: bool = False
+
+
+def _format_add_batch(outcomes: list[_AddOutcome]) -> str:
+    refreshed = any(item.refreshed for item in outcomes)
+    suffix = "（新增满 10 张，已触发 SQLite 采样数据更新）" if refreshed else ""
+    if len(outcomes) == 1:
+        only = outcomes[0]
+        if only.kind == "added":
+            return f"已加入 1 张藏宝图{suffix}"
+        return only.detail
+    counts = {
+        kind: sum(1 for item in outcomes if item.kind == kind)
+        for kind in ("added", "duplicate", "covered", "error", "unreadable")
+    }
+    labels = (
+        ("added", "已加入", "张藏宝图"),
+        ("duplicate", "已重复", "张"),
+        ("covered", "未全开", "张"),
+        ("error", "处理失败", "张"),
+        ("unreadable", "读取失败", "张"),
+    )
+    parts = [f"{label} {counts[kind]} {unit}" for kind, label, unit in labels if counts[kind]]
+    if len(parts) == 1:
+        return f"{parts[0]}{suffix}"
+    return f"处理完成（共 {len(outcomes)} 张）：{'，'.join(parts)}{suffix}"
 
 
 class TreasureFlow:
@@ -89,24 +132,38 @@ class TreasureFlow:
             _, folder = self._uploads.popleft()
             folder.cleanup()
         handled = False
+        pending_adds: dict[tuple[str, str], list[_AddOutcome]] = {}
         for message in sorted(messages, key=_stamp):
-            command = _command(message)
+            parsed = _command(message)
             key = _person(chat_name, message)
-            if command:
-                self.sessions[key] = _Session(command, _SLOTS[command], _stamp(message))
-                if not self._deliver_text(chat_name, _ACK[command]):
-                    return True
-                self.mark_replied(chat_name, message, _ACK[command])
+            if parsed:
+                command, remaining_digs = parsed
+                if key in pending_adds:
+                    if not self._flush_add_batch(chat_name, key, pending_adds.pop(key)):
+                        return True
+                    handled = True
+                self.sessions[key] = _Session(command, _SLOTS[command], _stamp(message), remaining_digs)
+                self.mark_replied(chat_name, message, "")
                 handled = True
                 continue
             session = self.sessions.get(key)
             if session is None or message.message_type != "image" or _stamp(message) <= session.after:
+                continue
+            if session.mode == "add":
+                batch = pending_adds.setdefault(key, [])
+                if len(batch) >= session.remaining:
+                    continue
+                batch.append(self._process_add_image(message))
                 continue
             if not self._consume_image(chat_name, message, session):
                 return True
             handled = True
             if session.remaining <= 0:
                 self.sessions.pop(key, None)
+        for key, outcomes in pending_adds.items():
+            if not self._flush_add_batch(chat_name, key, outcomes):
+                return True
+            handled = True
         return handled
 
     def _consume_image(self, chat_name: str, message: ChatMessage, session: _Session) -> bool:
@@ -116,10 +173,8 @@ class TreasureFlow:
             if path is None:
                 reply = "这张图片读不到"
                 sent = self._deliver_text(chat_name, reply)
-            elif session.mode == "predict":
-                reply, sent = self._predict(chat_name, path)
             else:
-                reply, sent = self._add(chat_name, path)
+                reply, sent = self._predict(chat_name, path, session.remaining_digs)
         finally:
             if path is not None:
                 path.unlink(missing_ok=True)
@@ -129,9 +184,50 @@ class TreasureFlow:
         session.remaining -= 1
         return True
 
-    def _predict(self, chat_name: str, path: Path) -> tuple[str, bool]:
+    def _process_add_image(self, message: ChatMessage) -> _AddOutcome:
+        fetched = self.fetch_image(message)
+        path = Path(fetched) if fetched else None
         try:
-            pixels, board, prediction = self.service.predict_image(path)
+            if path is None:
+                return _AddOutcome(message, "unreadable", "这张图片读不到")
+            if hasattr(self.service, "add_image"):
+                result, refreshed = self.service.add_image(path)
+            else:
+                result, refreshed = self.service.add(path), False
+        except CoveredTreasureMapError as exc:
+            return _AddOutcome(message, "covered", str(exc))
+        except CoverTemplateError as exc:
+            return _AddOutcome(message, "error", str(exc))
+        except TreasureMapError:
+            return _AddOutcome(message, "error", "这张藏宝图处理失败")
+        finally:
+            if path is not None:
+                path.unlink(missing_ok=True)
+        if result.status == "duplicate":
+            return _AddOutcome(message, "duplicate", "已重复")
+        return _AddOutcome(message, "added", "已加入", refreshed=refreshed)
+
+    def _flush_add_batch(self, chat_name: str, key: tuple[str, str], outcomes: list[_AddOutcome]) -> bool:
+        if not outcomes:
+            return True
+        reply = _format_add_batch(outcomes)
+        if not self._deliver_text(chat_name, reply):
+            return False
+        for item in outcomes:
+            self.mark_replied(chat_name, item.message, reply)
+        session = self.sessions.get(key)
+        if session is not None:
+            session.remaining -= len(outcomes)
+            if session.remaining <= 0:
+                self.sessions.pop(key, None)
+        return True
+
+    def _predict(self, chat_name: str, path: Path, remaining_digs: int | None = None) -> tuple[str, bool]:
+        try:
+            try:
+                pixels, board, prediction = self.service.predict_image(path, remaining_digs=remaining_digs)
+            except TypeError:
+                pixels, board, prediction = self.service.predict_image(path)
         except CoverTemplateError as exc:
             reply = str(exc)
             return reply, self._deliver_text(chat_name, reply)
@@ -140,32 +236,12 @@ class TreasureFlow:
             reply = message if "build-model" in message else f"{message}（建议发原图重试）"
             return reply, self._deliver_text(chat_name, reply)
 
-        reply = _format_prediction_reply(board, prediction)
+        reply = _format_prediction_reply(board, prediction, remaining_digs)
         if not self._deliver_text(chat_name, reply):
             return reply, False
         if not (prediction.get("recommendedCells") or []):
             return reply, True
         return self._deliver_prediction_image(chat_name, pixels, board, prediction, reply)
-
-    def _add(self, chat_name: str, path: Path) -> tuple[str, bool]:
-        try:
-            if hasattr(self.service, "add_image"):
-                result, refreshed = self.service.add_image(path)
-            else:
-                result, refreshed = self.service.add(path), False
-        except (CoveredTreasureMapError, CoverTemplateError) as exc:
-            reply = str(exc)
-            return reply, self._deliver_text(chat_name, reply)
-        except TreasureMapError:
-            reply = "这张藏宝图处理失败"
-            return reply, self._deliver_text(chat_name, reply)
-        if result.status == "duplicate":
-            reply = "已重复"
-        elif refreshed:
-            reply = "已加入（新增满 10 张，已触发 SQLite 采样数据更新）"
-        else:
-            reply = "已加入"
-        return reply, self._deliver_text(chat_name, reply)
 
     def _deliver_text(self, chat_name: str, text: str) -> bool:
         return _delivered(self.send_text(chat_name, text))

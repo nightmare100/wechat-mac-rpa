@@ -14,7 +14,10 @@ from .recognition import BoardRecognizer
 _CELL = 50
 _PADDING = 45
 _ALIGNMENT = 5
+_EMPTY_MARGIN = 6
+_EMPTY_MAX_MAD = 4.5
 _ASSETS = Path(__file__).with_name("assets") / "items"
+_EMPTY_TILE = Path(__file__).with_name("assets") / "empty_tile.png"
 
 # Origin offsets are measured relative to each shape's logical center. These
 # masks describe the occupied cells, including rotations, independently of ink
@@ -45,6 +48,7 @@ class StructuredBoard:
     items: tuple[ItemPlacement, ...]
     cover_candidates: tuple[tuple[int, int], ...]
     conflicts: tuple[tuple[int, int], ...]
+    empty_cells: tuple[tuple[int, int], ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -65,6 +69,11 @@ class StructuredBoard:
             for row, col in item.occupied_cells:
                 if (row, col) not in excluded:
                     cells[row * COLS + col] = ITEM_CODES[item.item_type]
+        if not complete:
+            for row, col in self.empty_cells:
+                idx = row * COLS + col
+                if (row, col) not in excluded and cells[idx] == UNKNOWN:
+                    cells[idx] = ITEM_CODES["empty"]
         return tuple(cells)
 
     def observations(self) -> tuple[ObservedCell, ...]:
@@ -78,7 +87,13 @@ class StructuredBoard:
                     confidence = 0.0 if (row, col) in conflicts else 0.80
                     output.append(ObservedCell(row, col, True, confidence=confidence))
                 continue
-            output.append(ObservedCell(row, col, True, ITEM_TYPES[code], 0.95 if code == ITEM_CODES["crown"] else 0.80))
+            if code == ITEM_CODES["crown"]:
+                confidence = 0.95
+            elif code == ITEM_CODES["empty"]:
+                confidence = 0.90
+            else:
+                confidence = 0.80
+            output.append(ObservedCell(row, col, True, ITEM_TYPES[code], confidence))
         return tuple(output)
 
 
@@ -99,6 +114,7 @@ class LayoutRecognizer:
     def __init__(self, board_recognizer: BoardRecognizer | None = None):
         self.board_recognizer = board_recognizer or BoardRecognizer()
         self.templates = tuple(_load_templates())
+        self._empty_tile = _load_empty_tile()
 
     def recognize(self, image: np.ndarray) -> StructuredBoard:
         observation = self.board_recognizer.recognize(image)
@@ -116,8 +132,34 @@ class LayoutRecognizer:
             items.extend(_find_placements(padded, template))
         claims = Counter(cell for item in items for cell in item.occupied_cells)
         conflicts = tuple(sorted(cell for cell, occurrences in claims.items() if occurrences > 1))
+        empty_cells = _find_empty_cells(normalized, self._empty_tile, set(observation.cover_candidates) | set(claims))
         items.sort(key=lambda item: (item.row, item.col, item.item_type, item.rotation))
-        return StructuredBoard(board, tuple(items), observation.cover_candidates, conflicts)
+        return StructuredBoard(board, tuple(items), observation.cover_candidates, conflicts, empty_cells)
+
+
+def _load_empty_tile() -> np.ndarray | None:
+    if not _EMPTY_TILE.is_file():
+        return None
+    with Image.open(_EMPTY_TILE) as image:
+        return np.asarray(image.convert("RGB"), dtype=np.float32)
+
+
+def _find_empty_cells(
+    normalized: np.ndarray, empty_tile: np.ndarray | None, occupied_or_covered: set[tuple[int, int]]
+) -> tuple[tuple[int, int], ...]:
+    if empty_tile is None:
+        return ()
+    detected = []
+    for row in range(ROWS):
+        y0, y1 = row * _CELL + _EMPTY_MARGIN, (row + 1) * _CELL - _EMPTY_MARGIN
+        for col in range(COLS):
+            if (row, col) in occupied_or_covered:
+                continue
+            x0, x1 = col * _CELL + _EMPTY_MARGIN, (col + 1) * _CELL - _EMPTY_MARGIN
+            tile = normalized[y0:y1, x0:x1].astype(np.float32)
+            if float(np.mean(np.abs(tile - empty_tile))) <= _EMPTY_MAX_MAD:
+                detected.append((row, col))
+    return tuple(detected)
 
 
 def _load_templates():

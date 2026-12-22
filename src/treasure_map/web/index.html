@@ -53,7 +53,9 @@ ol,ul{padding-left:22px}
 <form id="upload" class="controls">
 <fieldset><legend>上传新版截图</legend>
 <label>截图（支持 ⌘V / Ctrl+V 粘贴）<input id="image" name="image" type="file" accept="image/*" required></label>
-<label>剩余挖掘次数<input id="digs" name="remainingDigs" type="number" min="0" max="120" step="1" placeholder="可留空"></label>
+<label>剩余挖掘次数<input id="digs" name="remainingDigs" type="number" min="0" max="120" step="1" placeholder="留空默认多刀；填 1 则只看单刀"></label>
+<label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="constraints" name="experimentalConstraints" type="checkbox" value="true" checked style="width:auto">启用空间约束推理</label>
+<label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="rollout" name="multiStepStrategy" type="checkbox" value="true" checked style="width:auto">剩余多刀时启用两步前瞻</label>
 <div class="actions"><button class="action primary" type="submit">识别并推荐</button><button class="action" id="paste" type="button">粘贴截图</button></div>
 </fieldset>
 </form>
@@ -186,12 +188,16 @@ function uploadFile(file) {
   const data = new FormData();
   data.append("image", file, file.name || "clipboard.png");
   if (field.value !== "") data.append("remainingDigs", field.value);
+  data.append("experimentalConstraints", ids("constraints").checked ? "true" : "false");
+  data.append("multiStepStrategy", ids("rollout").checked ? "true" : "false");
   predict("/v1/treasure/predict", data, {upload:true});
 }
 ids("upload").addEventListener("submit", event => {
   event.preventDefault();
   const data = new FormData(event.currentTarget);
   if (!data.get("remainingDigs")) data.delete("remainingDigs");
+  data.set("experimentalConstraints", ids("constraints").checked ? "true" : "false");
+  data.set("multiStepStrategy", ids("rollout").checked ? "true" : "false");
   predict("/v1/treasure/predict",data,{upload:true});
 });
 window.addEventListener("paste", event => {
@@ -232,7 +238,7 @@ ids("calculate").addEventListener("click", () => {
   const field = ids("digs");
   if (!field.reportValidity()) return;
   const remainingDigs = field.value === "" ? null : Number(field.value);
-  predict("/v1/treasure/predict/observations",JSON.stringify({observations:[...state.observations.values()],remainingDigs}),{headers:{"Content-Type":"application/json"}});
+  predict("/v1/treasure/predict/observations",JSON.stringify({observations:[...state.observations.values()],remainingDigs,experimentalConstraints:ids("constraints").checked,multiStepStrategy:ids("rollout").checked}),{headers:{"Content-Type":"application/json"}});
 });
 ids("clear").addEventListener("click", () => {
   state.observations.clear();
