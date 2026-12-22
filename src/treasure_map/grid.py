@@ -137,22 +137,34 @@ def _aligned_tile(search: np.ndarray, template: np.ndarray, mask: np.ndarray | N
 
 def covered_cells(image: np.ndarray, board: Board, cover_dir: Path = DEFAULT_COVER_DIR) -> frozenset[tuple[int, int]]:
     """Find cells whose pixels match any single-cell cover template."""
+    return cells_matching_cover(image, board, load_cover_templates(cover_dir))
+
+
+def load_cover_templates(cover_dir: Path, extra_paths: tuple[Path, ...] = ()) -> tuple[np.ndarray, ...]:
     templates = []
     try:
+        paths = list(extra_paths)
         if cover_dir.is_dir():
-            for path in sorted(cover_dir.iterdir()):
-                if path.name.lower() == _PRIZE_TEMPLATE:
-                    continue
-                if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-                    template = read_rgb(path)
-                    for size in _TILE_TEMPLATE_SIZES:
-                        tiles = cv2.resize(template, (size, size), interpolation=cv2.INTER_AREA)
-                        templates.append(tiles)
+            paths.extend(
+                path for path in sorted(cover_dir.iterdir())
+                if path.name.lower() != _PRIZE_TEMPLATE
+                and path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+            )
+        for path in paths:
+            template = read_rgb(path)
+            templates.extend(
+                cv2.resize(template, (size, size), interpolation=cv2.INTER_AREA) for size in _TILE_TEMPLATE_SIZES
+            )
     except (OSError, TreasureMapError, cv2.error) as exc:
         raise CoverTemplateError("藏宝图封面模板读取失败，请检查 cover_images") from exc
     if not templates:
         raise CoverTemplateError("缺少藏宝图封面模板，请先在 cover_images 放入单格封面图")
+    return tuple(templates)
 
+
+def cells_matching_cover(
+    image: np.ndarray, board: Board, templates: tuple[np.ndarray, ...]
+) -> frozenset[tuple[int, int]]:
     return frozenset(
         cell for cell, search in _cell_searches(image, board)
         if any(_cover_pixels_match(_aligned_tile(search, template), template) for template in templates)

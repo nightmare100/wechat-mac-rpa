@@ -21,9 +21,16 @@ from .grid import (
     same_board_pixels,
 )
 from .matcher import SiftComparator
-from .models import AddResult, CoveredTreasureMapError, FeatureSet, MatchResult, Similarity, Thresholds, TreasureMapError
-
-_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+from .models import (
+    IMAGE_SUFFIXES,
+    AddResult,
+    CoveredTreasureMapError,
+    FeatureSet,
+    MatchResult,
+    Similarity,
+    Thresholds,
+    TreasureMapError,
+)
 
 
 class TreasureMapLibrary:
@@ -69,7 +76,7 @@ class TreasureMapLibrary:
         source = Path(image_path)
         if self._match_cells:
             return self._add_by_cells(source)
-        if source.suffix.lower() not in _IMAGE_SUFFIXES:
+        if source.suffix.lower() not in IMAGE_SUFFIXES:
             raise TreasureMapError(f"不支持的藏宝图图片格式：{source.suffix or '无扩展名'}")
         query = self.extractor.extract(source, self.cache_dir)
         references = list(self._reference_features())
@@ -117,7 +124,7 @@ class TreasureMapLibrary:
         return MatchResult("found", best_path, best, second)
 
     def _add_by_cells(self, source: Path) -> AddResult:
-        if source.suffix.lower() not in _IMAGE_SUFFIXES:
+        if source.suffix.lower() not in IMAGE_SUFFIXES:
             raise TreasureMapError(f"不支持的藏宝图图片格式：{source.suffix or '无扩展名'}")
         image = read_rgb(source)
         board = board_for(image)
@@ -151,7 +158,7 @@ class TreasureMapLibrary:
         if not self.library_dir.exists():
             return
         for path in sorted(self.library_dir.rglob("*")):
-            if path.is_file() and path.suffix.lower() in _IMAGE_SUFFIXES:
+            if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
                 yield path
 
     @staticmethod
@@ -167,7 +174,7 @@ class TreasureMapLibrary:
         if not self.library_dir.exists():
             return
         for path in sorted(self.library_dir.rglob("*")):
-            if path.is_file() and path.suffix.lower() in _IMAGE_SUFFIXES:
+            if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
                 yield self.extractor.extract(path, self.cache_dir)
 
     def _rank(self, query: FeatureSet, references=None):

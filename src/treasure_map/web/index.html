@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>联盟宝藏 · 挖掘推荐</title>
+<style>
+:root{color-scheme:dark;--bg:#131813;--panel:#1b231c;--line:#354136;--ink:#eef2e8;--muted:#b6c2b1;--accent:#ebcb80;--focus:#a9d0ac}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,sans-serif}
+.shell{max-width:1120px;margin:auto;padding:36px clamp(16px,4vw,52px)}
+header{border-bottom:1px solid var(--line);margin-bottom:24px;padding-bottom:18px;display:flex;gap:16px;align-items:baseline;justify-content:space-between;flex-wrap:wrap}
+h1{font-size:clamp(25px,4vw,40px);font-weight:650;letter-spacing:-.035em;margin:0}
+h2{font-size:17px;margin:0 0 12px}
+small,.muted{color:var(--muted)}
+main{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(265px,1fr);gap:24px;align-items:start}
+.panel{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:16px}
+.board{position:relative;width:100%;aspect-ratio:10/12;isolation:isolate;border:1px solid var(--line);background:#222a23;overflow:hidden;border-radius:7px}
+#board-image{position:absolute;inset:0;width:100%;height:100%;object-fit:fill}
+#grid{position:absolute;inset:0;display:grid;grid-template-columns:repeat(10,minmax(0,1fr));grid-template-rows:repeat(12,minmax(0,1fr))}
+.cell{min-width:0;min-height:0;padding:0;background:transparent;border:0;border-right:1px solid #b7c7a33a;border-bottom:1px solid #b7c7a33a;border-radius:0;color:#fff;font-size:clamp(11px,2vw,16px)}
+.cell.revealed{background:#111c15a1}
+.cell.ranked{background:#695423ed;border:2px solid var(--accent);font-weight:750;color:white}
+.cell:focus-visible{position:relative;z-index:1;outline:2px solid var(--focus);outline-offset:-3px}
+.controls{display:grid;gap:14px}
+fieldset{padding:0;margin:0;border:0;display:grid;gap:8px;min-width:0}
+legend{font-weight:650;margin-bottom:8px;padding:0}
+label{display:grid;gap:5px;color:var(--muted);font-size:14px}
+input,select,button{font:inherit}
+input,select{background:#141b15;color:var(--ink);border:1px solid #546552;border-radius:6px;min-width:0;padding:8px;width:100%}
+input[type=file]{font-size:13px}
+button.action{padding:8px 12px;border-radius:6px;border:1px solid #6c7a65;background:#29372a;color:var(--ink);cursor:pointer;text-align:center}
+button.primary{background:var(--accent);color:#211b0e;border-color:var(--accent);font-weight:650}
+button:disabled{opacity:.5;cursor:wait}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+hr{border:0;border-top:1px solid var(--line);width:100%;margin:4px 0}
+p,ol,ul{margin:0}
+ol,ul{padding-left:22px}
+#alerts{display:grid;gap:6px;color:var(--muted);font-size:13px}
+#status{font-size:14px;color:var(--muted)}
+#status.error{color:#ffc1ad}
+@media(max-width:730px){.shell{padding-top:21px}main{grid-template-columns:1fr}.controls{grid-row:1}.board{max-width:520px;margin:auto}}
+</style>
+</head>
+<body>
+<div class="shell">
+<header><h1>联盟宝藏</h1><small id="model">新版图库</small></header>
+<main>
+<section class="panel" aria-label="藏宝图">
+<div class="board"><img id="board-image" alt="上传截图的棋盘区域" hidden><div id="grid" role="group" aria-label="12 行 10 列藏宝图"></div></div>
+</section>
+<section class="panel controls" aria-label="挖掘预测">
+<form id="upload" class="controls">
+<fieldset><legend>上传新版截图</legend>
+<label>截图<input id="image" name="image" type="file" accept="image/*" required></label>
+<label>剩余挖掘次数<input id="digs" name="remainingDigs" type="number" min="0" max="120" step="1" placeholder="可留空"></label>
+<button class="action primary" type="submit">识别并推荐</button>
+</fieldset>
+</form>
+<hr>
+<fieldset><legend>修正棋盘</legend>
+<label>点击格子时标为
+<select id="item"><option value="unknown">未翻开</option><option value="revealed">已翻开，物品未知</option><option value="empty">已翻开空格</option><option value="crown">皇冠</option><option value="sword">短剑</option><option value="key">钥匙</option><option value="dice">骰子</option><option value="anchor">船锚</option><option value="bow">弓箭</option><option value="chest">宝箱</option></select>
+</label>
+<div class="actions"><button class="action" id="calculate" type="button">重新推荐</button><button class="action" id="clear" type="button">清空标注</button></div>
+</fieldset>
+<label>显示
+<select id="view"><option value="ranking">前三格推荐</option><option value="single">只标第一格</option><option value="heat">位置热力图</option><option id="calibrated" value="probability" disabled>已校准概率</option></select>
+</label>
+<div><h2>推荐位置</h2><ol id="recommendations"></ol><p id="status" role="status">上传截图，或直接标注棋盘后计算。</p></div>
+<ul id="alerts" hidden></ul>
+</section>
+</main>
+</div>
+<script>
+"use strict";
+const columns = 10, rows = 12;
+const ids = name => document.getElementById(name);
+const items = {empty:"空格", crown:"皇冠", sword:"短剑", key:"钥匙", dice:"骰子", anchor:"船锚", bow:"弓箭", chest:"宝箱"};
+const symbols = {empty:"·", crown:"冠", sword:"剑", key:"钥", dice:"骰", anchor:"锚", bow:"弓", chest:"箱"};
+const state = {observations:new Map(), result:null, active:false};
+const grid = ids("grid");
+const buttons = Array.from({length:columns*rows}, (_, index) => {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "cell";
+  button.addEventListener("click", () => {
+    const selected = ids("item").value;
+    if (selected === "unknown") state.observations.delete(index);
+    else state.observations.set(index, {row:Math.floor(index/columns), col:index%columns, revealed:true,
+      itemType:selected === "revealed" ? null : selected, confidence:1});
+    clearResult("标注已修改，重新推荐后会更新结果。");
+  });
+  grid.appendChild(button);
+  return button;
+});
+function status(message, error=false) {
+  ids("status").textContent = message;
+  ids("status").classList.toggle("error", error);
+}
+function clearResult(message) {
+  state.result = null;
+  render();
+  status(message);
+}
+function render() {
+  const result = state.result;
+  const raw = result?.recommendedCells || [];
+  const view = ids("view").value;
+  const visibleRanks = new Map((view === "single" ? raw.slice(0,1) : raw).map((p,i) => [p.row*columns+p.col,i+1]));
+  const scores = result?.cells.map(c => c.recommendScore).filter(v => v !== null) || [];
+  const low = scores.length ? Math.min(...scores) : 0;
+  const high = scores.length ? Math.max(...scores) : 0;
+  const supportsProbability = result?.cells.some(cell => cell.crownProbability !== null) || false;
+  ids("calibrated").disabled = !supportsProbability;
+  if (!supportsProbability && view === "probability") ids("view").value = "heat";
+  buttons.forEach((button,index) => {
+    const known = state.observations.get(index);
+    const cell = result?.cells[index];
+    const rank = visibleRanks.get(index);
+    const showRank = rank && view !== "heat" && view !== "probability";
+    button.classList.toggle("revealed", Boolean(known));
+    button.classList.toggle("ranked", Boolean(showRank));
+    button.style.backgroundColor = "";
+    button.textContent = known ? (symbols[known.itemType] || "·") : showRank ? String(rank) : "";
+    if (!known && cell?.recommendScore != null && (view === "heat" || view === "probability")) {
+      const portion = high > low ? (cell.recommendScore-low)/(high-low) : 0;
+      button.style.backgroundColor = `rgba(199,161,76,${0.10+portion*0.45})`;
+      if (view === "probability" && cell.crownProbability != null) button.textContent = Math.round(cell.crownProbability*100)+"%";
+      else if (rank) button.textContent = String(rank);
+    }
+    const location = `第 ${Math.floor(index/columns)+1} 行第 ${index%columns+1} 列`;
+    button.setAttribute("aria-label", location + (known ? "，已翻开 "+(items[known.itemType] || "") : rank ? "，推荐 "+rank : "，未标注"));
+  });
+  ids("recommendations").replaceChildren(...raw.map(p => {
+    const li = document.createElement("li");
+    li.textContent = `第 ${p.row+1} 行，第 ${p.col+1} 列`;
+    return li;
+  }));
+  const warnings = result?.warnings || [];
+  ids("alerts").hidden = !warnings.length;
+  ids("alerts").replaceChildren(...warnings.map(warning => {
+    const li = document.createElement("li"); li.textContent = warning; return li;
+  }));
+}
+async function predict(path, body, options={}) {
+  if (state.active) return;
+  state.active = true;
+  const controls = Array.from(document.querySelectorAll(".action,.cell"));
+  controls.forEach(control => control.disabled = true);
+  status(options.upload ? "正在识别棋盘…" : "正在计算推荐…");
+  try {
+    const response = await fetch(path,{method:"POST",body,headers:options.headers});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail?.message || "请检查截图或挖掘次数。");
+    state.result = result;
+    if (options.upload) {
+      state.observations = new Map(result.observations.map(o => [o.row*columns+o.col,o]));
+      ids("board-image").src = result.boardImage;
+      ids("board-image").hidden = false;
+    }
+    render();
+    const confidence = {high:"高",medium:"中",low:"低",unavailable:"无法估计"}[result.confidence];
+    status(result.recommendedCells.length ? `可信度 ${confidence} · 相符布局 ${result.matchedMapCount} · ${new Date().toLocaleTimeString()}` : "当前没有可推荐的格子。");
+  } catch (error) {
+    if (options.upload) {
+      ids("board-image").hidden = true;
+      state.observations.clear();
+    }
+    state.result = null;
+    render();
+    status(error.message || "连接失败，请重试。", true);
+  } finally {
+    controls.forEach(control => control.disabled = false);
+    state.active = false;
+  }
+}
+ids("upload").addEventListener("submit", event => {
+  event.preventDefault();
+  const data = new FormData(event.currentTarget);
+  if (!data.get("remainingDigs")) data.delete("remainingDigs");
+  predict("/v1/treasure/predict",data,{upload:true});
+});
+ids("calculate").addEventListener("click", () => {
+  const field = ids("digs");
+  if (!field.reportValidity()) return;
+  const remainingDigs = field.value === "" ? null : Number(field.value);
+  predict("/v1/treasure/predict/observations",JSON.stringify({observations:[...state.observations.values()],remainingDigs}),{headers:{"Content-Type":"application/json"}});
+});
+ids("clear").addEventListener("click", () => {
+  state.observations.clear();
+  ids("board-image").hidden = true;
+  clearResult("标注已清空。");
+});
+ids("view").addEventListener("change",render);
+fetch("/v1/treasure/status").then(response => response.ok ? response.json() : null).then(model => {
+  if (model) ids("model").textContent = `新版图库 · ${model.uniqueLayouts} 组布局`;
+}).catch(() => {});
+render();
+</script>
+</body>
+</html>

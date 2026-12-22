@@ -5,6 +5,8 @@ from typing import Literal
 
 import numpy as np
 
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
 
 class TreasureMapError(RuntimeError):
     """An image or treasure map library operation could not be completed."""

@@ -1,0 +1,201 @@
+"""Version-specific crown priors and conditional layout matching."""
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Iterable
+
+import numpy as np
+
+from .grid import COLS, ROWS
+from .models import TreasureMapError
+
+if TYPE_CHECKING:
+    from .constraints import ConstraintSampler
+
+CELL_COUNT = ROWS * COLS
+ITEM_TYPES = ("empty", "crown", "sword", "key", "dice", "anchor", "bow", "chest")
+ITEM_CODES = {item: code for code, item in enumerate(ITEM_TYPES)}
+CROWN = ITEM_CODES["crown"]
+UNKNOWN = -1
+MIN_CONDITIONAL_ESS = 3.0
+PRIOR_STRENGTH = 10.0
+
+
+@dataclass(frozen=True)
+class ObservedCell:
+    row: int
+    col: int
+    revealed: bool
+    item_type: str | None = None
+    confidence: float = 1.0
+
+
+@dataclass(frozen=True)
+class Layout:
+    layout_hash: str
+    cells: tuple[int, ...]
+    # Known independent occurrences may have weight greater than one. Unlinked
+    # screenshots with the same layout share a single unit of weight.
+    weight: int = 1
+
+
+class PredictionIndex:
+    def __init__(
+        self, layouts: Iterable[Layout], *, model_version: str, sampler: "ConstraintSampler | None" = None
+    ):
+        self.layouts = tuple(layouts)
+        if not self.layouts:
+            raise TreasureMapError("当前版本没有可用于预测的已复核地图")
+        if any(
+            len(layout.cells) != CELL_COUNT or layout.weight <= 0
+            or any(code < UNKNOWN or code >= len(ITEM_TYPES) for code in layout.cells)
+            for layout in self.layouts
+        ):
+            raise TreasureMapError("图库存在无效的棋盘矩阵")
+        self.model_version = model_version
+        self.sampler = sampler
+        self.cells = np.asarray([layout.cells for layout in self.layouts], dtype=np.int8)
+        self.weights = np.asarray([layout.weight for layout in self.layouts], dtype=np.float64)
+        self.crowns = self.cells == CROWN
+        counts_per_map = self.crowns.sum(1)
+        self.crown_count = int(counts_per_map[0]) if np.all(counts_per_map == counts_per_map[0]) else None
+        self.typed = self.cells != UNKNOWN
+        self._by_cell = {code: self.cells == code for code in ITEM_CODES.values()}
+        counts = self.crowns.T @ self.weights
+        background = counts.sum() / (self.weights.sum() * CELL_COUNT)
+        self.prior = (counts + PRIOR_STRENGTH * background) / (self.weights.sum() + PRIOR_STRENGTH)
+
+    def estimate(
+        self, observations: Iterable[ObservedCell], remaining_digs: int | None = None, *,
+        use_constraints: bool = False, information_weight: float = 0.0, rollout: bool = False,
+    ) -> tuple[dict, np.ndarray]:
+        if remaining_digs is not None and remaining_digs < 0:
+            raise TreasureMapError("剩余挖掘次数不能小于 0")
+        given: dict[int, ObservedCell] = {}
+        for observation in observations:
+            if not (0 <= observation.row < ROWS and 0 <= observation.col < COLS):
+                raise TreasureMapError("观测坐标超出棋盘")
+            if not 0 <= observation.confidence <= 1 or (
+                observation.item_type is not None
+                and (observation.item_type not in ITEM_CODES or not observation.revealed)
+            ):
+                raise TreasureMapError("观测物品或识别置信度无效")
+            key = observation.row * COLS + observation.col
+            if key in given:
+                raise TreasureMapError("同一个格子存在重复观测")
+            given[key] = observation
+
+        weights = self.weights.copy()
+        evidence = False
+        for cell, observation in given.items():
+            if observation.item_type is None or observation.confidence == 0:
+                continue
+            code = ITEM_CODES[observation.item_type]
+            matching = self._by_cell[code][:, cell]
+            # Crown-only layouts have useful positive/negative crown evidence,
+            # but supply no assertion about the identity of non-crown cells.
+            known = self.typed[:, cell]
+            if code == CROWN:
+                known = np.ones(len(weights), dtype=bool)
+            if not known.any():
+                continue
+            evidence = True
+            mismatch = known & ~matching
+            confidence = observation.confidence
+            weights[mismatch] *= 0.0 if confidence >= 0.9 else 1.0 - confidence
+
+        warnings = ["当前样本仅支持相对排序，格子概率有待独立校准。"]
+        matched = int(np.count_nonzero(weights)) if evidence else 0
+        ess = float(weights.sum() ** 2 / (weights @ weights)) if matched else None
+        info: np.ndarray | None = None
+        if ess is not None and ess >= MIN_CONDITIONAL_ESS:
+            conditional = (self.crowns.T @ weights) / weights.sum()
+            # Shrink sparse conditional estimates towards the version prior.
+            probabilities = (ess * conditional + PRIOR_STRENGTH * self.prior) / (ess + PRIOR_STRENGTH)
+            method = "historical_conditional"
+            confidence = "medium" if ess >= 15 else "low"
+            groups = np.stack([matrix.T @ weights for matrix in self._by_cell.values()])
+            known_mass = groups.sum(0)
+            if np.allclose(known_mass, weights.sum()):
+                fractions = groups / weights.sum()
+                info = -(fractions * np.log2(np.maximum(fractions, np.finfo(float).tiny))).sum(0)
+        else:
+            probabilities = self.prior.copy()
+            method = "version_prior"
+            confidence = "low"
+            sampled = (
+                self.sampler.sample(tuple(given.values()), self.prior)
+                if evidence and use_constraints and self.sampler else None
+            )
+            if sampled is not None:
+                probabilities = (sampled.probabilities + self.prior) / 2
+                method = "experimental_constraints"
+                warnings.append(f"使用了 {sampled.distinct} 种不同的约束皇冠组合，结果仅供实验对照。")
+            elif evidence:
+                warnings.append("相符的历史布局太少，使用该版本的总体位置排序。")
+
+        revealed = {cell for cell, observation in given.items() if observation.revealed}
+        seen_crowns = sum(
+            observation.item_type == "crown" and observation.confidence >= 0.9 for observation in given.values()
+        )
+        if self.crown_count is not None and seen_crowns > self.crown_count:
+            raise TreasureMapError("已标注的皇冠数超过新版样本的固定皇冠数")
+        sufficient_crowns = self.crown_count is not None and seen_crowns == self.crown_count
+        available = set(range(CELL_COUNT)) - revealed
+        scores = probabilities.copy()
+        if info is not None and remaining_digs != 1:
+            scores += information_weight * info
+            if rollout and len(available) > 1:
+                scores = self._two_dig_scores(scores, weights, available)
+        order = [] if sufficient_crowns else sorted(available, key=lambda cell: (-scores[cell], cell))
+        recommendation_count = min(3, remaining_digs) if remaining_digs is not None else 3
+        cells = []
+        for cell in range(CELL_COUNT):
+            row, col = divmod(cell, COLS)
+            item = given[cell].item_type if cell in given else None
+            cells.append({
+                "row": row,
+                "col": col,
+                "revealed": cell in revealed,
+                "itemType": item,
+                "crownProbability": None,
+                "informationGain": float(info[cell]) if info is not None and cell not in revealed else None,
+                "recommendScore": float(scores[cell]) if cell not in revealed and not sufficient_crowns else None,
+            })
+        return ({
+            "rows": ROWS,
+            "columns": COLS,
+            "cells": cells,
+            "matchedMapCount": matched,
+            "effectiveSampleSize": ess,
+            "confidence": confidence if order else "unavailable",
+            "recommendedCells": [{"row": cell // COLS, "col": cell % COLS} for cell in order[:recommendation_count]],
+            "modelVersion": self.model_version,
+            "method": method,
+            "warnings": warnings,
+        }, probabilities)
+
+    def _two_dig_scores(self, probabilities: np.ndarray, weights: np.ndarray, available: set[int]) -> np.ndarray:
+        # Limit the two-step comparison to the best current cells and evaluate
+        # future outcomes only on the historical candidates with nonzero weight.
+        shortlist = sorted(available, key=lambda cell: (-probabilities[cell], cell))[:10]
+        scores = probabilities.copy()
+        total = weights.sum()
+        for cell in shortlist:
+            future = 0.0
+            remaining = sorted(available - {cell})
+            for matches in self._by_cell.values():
+                outcome = weights * matches[:, cell]
+                mass = outcome.sum()
+                if mass:
+                    next_prob = (self.crowns.T @ outcome + PRIOR_STRENGTH * self.prior) / (mass + PRIOR_STRENGTH)
+                    future += (mass / total) * next_prob[remaining].max()
+            scores[cell] += future
+        return scores
+
+    def predict(
+        self, observations: Iterable[ObservedCell], remaining_digs: int | None = None, *,
+        use_constraints: bool = False,
+    ) -> dict:
+        prediction, _ = self.estimate(
+            observations, remaining_digs, use_constraints=use_constraints
+        )
+        return prediction

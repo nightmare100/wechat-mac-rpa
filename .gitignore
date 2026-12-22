@@ -38,6 +38,8 @@ data/memory/
 data/**/*.db
 data/**/*.sqlite*
 data/**/*.jsonl
+data/treasure_map/new_version_model.json
+data/treasure_map/new_version_backtest.json
 
 # 本地模型权重（仅保留目录说明）
 models/*
