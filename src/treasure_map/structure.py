@@ -80,11 +80,23 @@ class StructuredBoard:
             if cells & occupied or cells & empties:
                 continue
             candidates.append(item)
-        claims = Counter(cell for item in candidates for cell in item.occupied_cells)
-        if any(count > 1 for count in claims.values()):
-            return ()
+        accepted: list[ItemPlacement] = []
+        claimed: dict[tuple[int, int], float] = {}
+        for item in sorted(
+            candidates,
+            key=lambda candidate: (candidate.template_error, candidate.row, candidate.col, candidate.item_type, candidate.rotation),
+        ):
+            overlaps = [claimed[cell] for cell in item.occupied_cells if cell in claimed]
+            if overlaps:
+                # Reject the whole board if an overlapping partial match has a comparable error.
+                if item.template_error <= max(overlaps) * 2.0:
+                    return ()
+                continue
+            accepted.append(item)
+            for cell in item.occupied_cells:
+                claimed[cell] = item.template_error
         return tuple(sorted(
-            (*self.items, *candidates),
+            (*self.items, *accepted),
             key=lambda item: (item.row, item.col, item.item_type, item.rotation),
         ))
 
@@ -125,16 +137,16 @@ class StructuredBoard:
         known_covers = set(self.cover_candidates)
         conflicts = set(self.conflicts)
         inferred: dict[tuple[int, int], str] = {}
-        inferred_conflicts: set[tuple[int, int]] = set()
-        for item in self.inferred_items:
+        for item in sorted(
+            self.inferred_items,
+            key=lambda candidate: (
+                candidate.template_error, candidate.row, candidate.col, candidate.item_type, candidate.rotation
+            ),
+        ):
+            if any(cell in inferred or cell in conflicts for cell in item.occupied_cells):
+                continue
             for cell in item.occupied_cells:
-                existing = inferred.get(cell)
-                if existing is not None and existing != item.item_type:
-                    inferred_conflicts.add(cell)
-                else:
-                    inferred[cell] = item.item_type
-        for cell in inferred_conflicts:
-            inferred.pop(cell, None)
+                inferred[cell] = item.item_type
 
         for cell, code in enumerate(self.matrix(complete=self.complete)):
             row, col = divmod(cell, COLS)

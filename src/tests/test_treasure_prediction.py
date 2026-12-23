@@ -156,7 +156,9 @@ def test_zero_remaining_digs_skips_ig_and_rollout_and_constraints_bypass_cache()
     calls = 0
 
     class FakeIndex:
-        def predict(self, observations, remaining_digs, *, use_constraints=False, rollout=False):
+        def predict(
+            self, observations, remaining_digs, *, use_constraints=False, rollout=False, constraint_timeout=0.060
+        ):
             nonlocal calls
             calls += 1
             return {"calls": calls, "use_constraints": use_constraints, "rollout": rollout}
@@ -256,3 +258,97 @@ def test_logically_complete_board_resolves_covered_items_and_forced_empty_cells(
         inferred_items=(partial_chest,),
     )
     assert incomplete.complete is False
+
+    # A much weaker overlapping false-positive partial match is discarded cleanly.
+    weak_false = ItemPlacement(
+        "bow", 6, 7, 0, ((6, 7), (6, 8), (6, 9), (7, 8), (7, 9), (8, 9)), 0.045
+    )
+    with_weak = StructuredBoard(
+        Board(0, 0, 100, 120),
+        tuple(items),
+        cover_candidates=((6, 7), (6, 9), (11, 9)),
+        conflicts=(),
+        inferred_items=(partial_chest, weak_false),
+    )
+    assert with_weak.complete is True
+    assert len(with_weak.resolved_items) == 34
+
+    # A comparable-error overlapping partial match remains ambiguous and is rejected.
+    ambiguous = ItemPlacement(
+        "bow", 6, 7, 0, ((6, 7), (6, 8), (6, 9), (7, 8), (7, 9), (8, 9)), 0.030
+    )
+    with_ambiguous = StructuredBoard(
+        Board(0, 0, 100, 120),
+        tuple(items),
+        cover_candidates=((6, 7), (6, 9), (11, 9)),
+        conflicts=(),
+        inferred_items=(partial_chest, ambiguous),
+    )
+    assert with_ambiguous.complete is False
+
+    # observations() keeps the lower-error inferred item when two same-type partial matches overlap.
+    strong_bow = ItemPlacement("bow", 9, 3, 180, ((9, 3), (9, 4), (10, 4)), 0.009)
+    weak_bow = ItemPlacement("bow", 9, 4, 0, ((9, 4), (9, 5), (10, 5)), 0.035)
+    overlap_board = StructuredBoard(
+        Board(0, 0, 100, 120),
+        (),
+        ((9, 3), (9, 5), (10, 5)),
+        (),
+        inferred_items=(weak_bow, strong_bow),
+    )
+    by_coord = {(cell.row, cell.col): cell for cell in overlap_board.observations()}
+    assert by_coord[(9, 3)].item_type == "bow"
+    assert (9, 5) not in by_coord and (10, 5) not in by_coord
+
+
+def test_exact_cover_solver_enforces_observations_completed_items_and_repulsion():
+    from src.treasure_map.exact_cover import ExactCoverSolver
+
+    # Build synthetic layout with 1x2 horizontal/vertical swords and 2 crowns.
+    def make_layout(identity, crowns, swords):
+        cells = [0] * CELL_COUNT
+        items = []
+        for r, c in crowns:
+            cells[r * 10 + c] = ITEM_CODES["crown"]
+            items.append({"item_type": "crown", "row": r, "col": c, "rotation": 0, "occupied_cells": [(r, c)]})
+        for occ in swords:
+            for r, c in occ:
+                cells[r * 10 + c] = ITEM_CODES["sword"]
+            items.append({
+                "item_type": "sword", "row": occ[0][0], "col": occ[0][1],
+                "rotation": 0 if occ[0][0] == occ[1][0] else 270, "occupied_cells": list(occ),
+            })
+        return {"layout_hash": identity, "cells": cells, "items": items, "sources": [f"{identity}.png"]}
+
+    records = [
+        make_layout("a", [(2, 2), (5, 5)], [((0, 0), (0, 1)), ((0, 2), (1, 2))]),
+        make_layout("b", [(2, 7), (5, 4)], [((0, 8), (0, 9)), ((0, 7), (1, 7))]),
+    ]
+    solver = ExactCoverSolver(records)
+    assert solver.ready is True
+
+    # Completed horizontal sword at (0, 0)-(0, 1) and revealed crown at (2, 2).
+    obs = (
+        ObservedCell(0, 0, True, "sword", 0.9),
+        ObservedCell(0, 1, True, "sword", 0.9),
+        ObservedCell(2, 2, True, "crown", 0.95),
+        ObservedCell(3, 3, True, "empty", 0.9),
+    )
+    probs = solver.solve(obs)
+    assert probs is not None
+    assert probs.shape == (CELL_COUNT,)
+    assert np.isclose(probs[0], 0.0) and np.isclose(probs[1], 0.0)
+    assert np.isclose(probs[22], 1.0)
+    assert np.isclose(probs[33], 0.0)
+
+    index = PredictionIndex(
+        [Layout(r["layout_hash"], tuple(r["cells"])) for r in records],
+        model_version="test-ipf",
+        exact_cover=solver,
+    )
+    pred = index.predict(obs, remaining_digs=3, use_exact_cover=True)
+    assert pred["method"] == "exact_cover_ipf"
+    assert pred["confidence"] == "medium"
+    assert len(pred["recommendedCells"]) == 3
+    rec_coords = {(c["row"], c["col"]) for c in pred["recommendedCells"]}
+    assert not (rec_coords & {(0, 0), (0, 1), (2, 2), (3, 3)})

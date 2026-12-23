@@ -82,6 +82,7 @@ _THIRD_PARTY_PRAISE_RE = re.compile(
 _NEW_TOPIC_RE = re.compile(r"^(?:对了|另外|顺便问|换个话题|问个别的)")
 _EXPLICIT_CONTINUATION_RE = re.compile(r"^(?:说回刚才|接着刚才|还是刚才那张|就是刚才那张)")
 _CONTINUATION_OPENER_RE = re.compile(r"^(?:就是|确实|也是|可不是|没错|哈哈+|嘿嘿+|对[啊呀诶]|嗯+[，,。！!\s]|嗯+$)")
+_DIRECT_SECOND_PERSON_RE = re.compile(r"你(?!们)")
 
 
 def _leading_mention(reply: str, target: Optional[str] = None) -> Optional[re.Match[str]]:
@@ -125,6 +126,8 @@ CHIME_FOLLOWUP_ROUNDS = (1, 3)      # 主动插话：随机 1～3 轮
 FOLLOWUP_TTL_SECONDS = 600
 CHIME_FOLLOWUP_TTL_SECONDS = 300    # 主动插话：5 分钟有效（秒）
 FOLLOWUP_MAX_OTHER_MESSAGES = 5
+FOLLOWUP_DIRECT_SECOND_PERSON_TTL_SECONDS = 180
+FOLLOWUP_DIRECT_SECOND_PERSON_MAX_OTHER = 2
 _DIRECT_REPLY_ROUTES = {"at", "quote", "named", "followup"}
 
 
@@ -405,8 +408,23 @@ class FollowupTracker:
             topic = _topic_text(text)
             if _CONTINUATION_OPENER_RE.match(text) or (
                 SequenceMatcher(None, topic, anchor_topic).find_longest_match().size >= 3
-            ) or (len(topic) >= 4 and topic[:2] in anchor_topic and topic[:2] not in {"这个", "那个", "今天", "可以"}):
+            ) or (len(topic) >= 4 and topic[:2] in anchor_topic and topic[:2] not in {"这个", "那个", "今天", "可以", "你们"}):
                 result[id(msg)] = anchor
+                continue
+            if entry.keyword_allowed and _DIRECT_SECOND_PERSON_RE.search(text):
+                last_reply = anchor.replies[-1]
+                msg_time = msg.create_time if msg.create_time else self.now()
+                if msg_time - last_reply.sent_at <= FOLLOWUP_DIRECT_SECOND_PERSON_TTL_SECONDS:
+                    start = positions.get(id(last_reply.seen_through), -1) + 1
+                    if last_self is not None and last_self >= start:
+                        start = last_self + 1
+                    end = positions.get(id(msg), len(history))
+                    intervening_others = sum(
+                        m.sender_type == SenderType.OTHER and not _same_sender_key(_sender_key(msg), _sender_key(m))
+                        for m in history[start:end]
+                    )
+                    if intervening_others <= FOLLOWUP_DIRECT_SECOND_PERSON_MAX_OTHER:
+                        result[id(msg)] = anchor
         return result
 
     def record(self, chat: str, unreplied: List[ChatMessage], replies: List[str], fresh_targets=(),

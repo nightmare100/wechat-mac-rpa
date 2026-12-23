@@ -41,7 +41,7 @@ class ObservationRequest(BaseModel):
     remainingDigs: int | None = Field(default=None, ge=0, le=CELL_COUNT)
     gameVersion: str = GAME_VERSION
     experimentalConstraints: bool = False
-    multiStepStrategy: bool = True
+    multiStepStrategy: bool = False
 
 
 def _error(status: int, code: str, message: str) -> HTTPException:
@@ -104,13 +104,15 @@ def _predict(
     use_constraints: bool = False, rollout: bool = False,
 ) -> dict:
     if use_constraints:
-        return index.predict(observations, remaining_digs, use_constraints=True, rollout=rollout)
+        return index.predict(
+            observations, remaining_digs, use_constraints=True, rollout=rollout, constraint_timeout=0.25
+        )
     return _predict_cached(index, observations, remaining_digs, rollout)
 
 
 def _image_prediction(
     payload: bytes, index: PredictionIndex, remaining_digs: int | None,
-    use_constraints: bool, rollout: bool = True,
+    use_constraints: bool, rollout: bool = False,
 ) -> dict:
     image = _decode(payload)
     try:
@@ -160,7 +162,7 @@ def create_app(model: Path = DEFAULT_MODEL) -> FastAPI:
         remainingDigs: Annotated[int | None, Form(ge=0, le=CELL_COUNT)] = None,
         gameVersion: Annotated[str, Form()] = GAME_VERSION,
         experimentalConstraints: Annotated[bool, Form()] = False,
-        multiStepStrategy: Annotated[bool, Form()] = True,
+        multiStepStrategy: Annotated[bool, Form()] = False,
     ):
         started = perf_counter()
         try:

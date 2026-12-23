@@ -214,9 +214,12 @@ def explore_catalog(catalog: dict) -> dict:
 
 def load_index(path: Path = DEFAULT_MODEL) -> PredictionIndex:
     from .constraints import ConstraintSampler
+    from .exact_cover import ExactCoverSolver
 
     data = load_catalog(path)
     return PredictionIndex(
         map(layout_from_record, data["layouts"]),
-        model_version=data["model_version"], sampler=ConstraintSampler(data["layouts"]),
+        model_version=data["model_version"],
+        sampler=ConstraintSampler(data["layouts"]),
+        exact_cover=ExactCoverSolver(data["layouts"]),
     )

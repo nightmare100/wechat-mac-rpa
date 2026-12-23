@@ -193,3 +193,57 @@ def test_interleaved_reply_parts_join_their_own_source():
     assert [part.text for part in anchor.replies] == ["九点集合", "在青竹碰头"]
     assert anchor.source is first
     assert tracker.candidates("g") == [("相缺", 2)]
+
+
+def test_direct_at_followup_allows_recent_second_person_turn():
+    tracker, clock = _tracker(rounds=2, clock=[1000.0])
+    seed = _m("我是牛大宝", "@囡囡 小姐姐，你吃了吗")
+    seed.create_time = 995
+    self_reply = ChatMessage("吃过了呀，你们继续挖", "自己", SenderType.SELF, "g", create_time=1000)
+    tracker.record_delivered("g", [seed], self_reply.text, False, [seed], sent_at=1000.0)
+
+    clock[0] = 1040.0
+    other = _m("马失前蹄-战神", "@我是牛大宝 能认 50%")
+    other.create_time = 1005
+    praise = _m("我是牛大宝", "朋友圈是你吗，你好漂亮")
+    praise.create_time = 1030
+    plural = _m("我是牛大宝", "你们晚上还打吗")
+    plural.create_time = 1031
+
+    history = [seed, self_reply, other, praise, plural]
+    candidates = tracker.message_candidates("g", [other, praise, plural], history)
+    assert set(candidates.keys()) == {id(praise)}
+    assert candidates[id(praise)].source is seed
+
+
+def test_direct_second_person_followup_respects_chime_ttl_and_other_messages():
+    # 1) 主动插话打开的窗口（非直接 @/引用）不放行无字面重叠的“你”
+    chime_tracker, clock = _tracker(rounds=2, clock=[1000.0])
+    chime_seed = _m("既梦", "刚打过通天塔")
+    chime_seed.create_time = 995
+    chime_reply = ChatMessage("这层确实难", "自己", SenderType.SELF, "g", create_time=1000)
+    chime_tracker.record_delivered("g", [chime_seed], chime_reply.text, True, [chime_seed], sent_at=1000.0)
+    clock[0] = 1030.0
+    ask = _m("既梦", "朋友圈是你吗，你好漂亮")
+    ask.create_time = 1020
+    assert chime_tracker.message_candidates("g", [ask], [chime_seed, chime_reply, ask]) == {}
+
+    # 2) 直接 @ 窗口超过短时窗或中间夹杂过多他人发言时，不放行
+    tracker, clock = _tracker(rounds=2, clock=[1000.0])
+    seed = _m("我是牛大宝", "@囡囡 小姐姐，你吃了吗")
+    seed.create_time = 995
+    self_reply = ChatMessage("吃过了呀", "自己", SenderType.SELF, "g", create_time=1000)
+    tracker.record_delivered("g", [seed], self_reply.text, False, [seed], sent_at=1000.0)
+
+    clock[0] = 1200.0
+    late = _m("我是牛大宝", "朋友圈是你吗，你好漂亮")
+    late.create_time = 1190
+    assert tracker.message_candidates("g", [late], [seed, self_reply, late]) == {}
+
+    clock[0] = 1040.0
+    others = [_m(f"路人{i}", f"消息{i}") for i in range(3)]
+    for idx, msg in enumerate(others):
+        msg.create_time = 1005 + idx
+    crowded = _m("我是牛大宝", "朋友圈是你吗，你好漂亮")
+    crowded.create_time = 1030
+    assert tracker.message_candidates("g", [crowded], [seed, self_reply, *others, crowded]) == {}

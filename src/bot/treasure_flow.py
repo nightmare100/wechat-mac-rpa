@@ -70,7 +70,9 @@ def _format_prediction_reply(board, prediction: dict, remaining_digs: int | None
         f"{idx + 1}. 第{item['row'] + 1}行第{item['col'] + 1}列"
         for idx, item in enumerate(recommended)
     )
-    if prediction.get("method") == "historical_conditional":
+    if prediction.get("method") == "exact_cover_ipf":
+        detail = "精确覆盖空间推理（结合已翻开物品与格局约束）"
+    elif prediction.get("method") == "historical_conditional":
         detail = f"历史条件匹配（相符布局 {prediction.get('matchedMapCount', 0)} 组）"
     elif prediction.get("method") == "experimental_constraints":
         detail = "空间约束推理（结合已翻开物品与空格）"
@@ -79,7 +81,7 @@ def _format_prediction_reply(board, prediction: dict, remaining_digs: int | None
     if remaining_digs == 1:
         detail += "；剩余 1 刀（单步最高概率）"
     elif remaining_digs is not None and remaining_digs > 1:
-        detail += f"；剩余 {remaining_digs} 刀（多步前瞻）"
+        detail += f"；剩余 {remaining_digs} 刀"
     if board.conflicts or (not board.cover_candidates and not board.complete):
         detail += "；部分格子识别有冲突，建议发原图"
     return f"推荐挖掘：{coords}\n{detail}"

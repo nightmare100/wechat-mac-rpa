@@ -55,7 +55,7 @@ ol,ul{padding-left:22px}
 <label>截图（支持 ⌘V / Ctrl+V 粘贴）<input id="image" name="image" type="file" accept="image/*" required></label>
 <label>剩余挖掘次数<input id="digs" name="remainingDigs" type="number" min="0" max="120" step="1" placeholder="留空默认多刀；填 1 则只看单刀"></label>
 <label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="constraints" name="experimentalConstraints" type="checkbox" value="true" checked style="width:auto">启用空间约束推理</label>
-<label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="rollout" name="multiStepStrategy" type="checkbox" value="true" checked style="width:auto">剩余多刀时启用两步前瞻</label>
+<label style="display:flex;align-items:center;gap:8px;cursor:pointer"><input id="rollout" name="multiStepStrategy" type="checkbox" value="true" style="width:auto">实验：两步前瞻策略</label>
 <div class="actions"><button class="action primary" type="submit">识别并推荐</button><button class="action" id="paste" type="button">粘贴截图</button></div>
 </fieldset>
 </form>

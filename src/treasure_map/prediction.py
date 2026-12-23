@@ -9,6 +9,7 @@ from .models import TreasureMapError
 
 if TYPE_CHECKING:
     from .constraints import ConstraintSampler
+    from .exact_cover import ExactCoverSolver
 
 CELL_COUNT = ROWS * COLS
 ITEM_TYPES = ("empty", "crown", "sword", "key", "dice", "anchor", "bow", "chest")
@@ -40,7 +41,12 @@ class Layout:
 
 class PredictionIndex:
     def __init__(
-        self, layouts: Iterable[Layout], *, model_version: str, sampler: "ConstraintSampler | None" = None
+        self,
+        layouts: Iterable[Layout],
+        *,
+        model_version: str,
+        sampler: "ConstraintSampler | None" = None,
+        exact_cover: "ExactCoverSolver | None" = None,
     ):
         self.layouts = tuple(layouts)
         if not self.layouts:
@@ -53,6 +59,7 @@ class PredictionIndex:
             raise TreasureMapError("图库存在无效的棋盘矩阵")
         self.model_version = model_version
         self.sampler = sampler
+        self.exact_cover = exact_cover
         self.cells = np.asarray([layout.cells for layout in self.layouts], dtype=np.int8)
         self.weights = np.asarray([layout.weight for layout in self.layouts], dtype=np.float64)
         self.crowns = self.cells == CROWN
@@ -66,7 +73,8 @@ class PredictionIndex:
 
     def estimate(
         self, observations: Iterable[ObservedCell], remaining_digs: int | None = None, *,
-        use_constraints: bool = False, information_weight: float = 0.0, rollout: bool = False,
+        use_constraints: bool = False, use_exact_cover: bool = False, information_weight: float = 0.0,
+        rollout: bool = False, constraint_timeout: float = 0.060,
     ) -> tuple[dict, np.ndarray]:
         if remaining_digs is not None and remaining_digs < 0:
             raise TreasureMapError("剩余挖掘次数不能小于 0")
@@ -112,7 +120,15 @@ class PredictionIndex:
         matched = int(np.count_nonzero(weights)) if evidence else 0
         ess = float(weights.sum() ** 2 / (weights @ weights)) if matched else None
         info: np.ndarray | None = None
-        if ess is not None and ess >= MIN_CONDITIONAL_ESS:
+        solved = (
+            self.exact_cover.solve(tuple(given.values()))
+            if use_exact_cover and self.exact_cover is not None else None
+        )
+        if solved is not None:
+            probabilities = solved
+            method = "exact_cover_ipf"
+            confidence = "medium" if evidence else "low"
+        elif ess is not None and ess >= MIN_CONDITIONAL_ESS:
             conditional = (self.crowns.T @ weights) / weights.sum()
             # Shrink sparse conditional estimates towards the version prior.
             probabilities = (ess * conditional + PRIOR_STRENGTH * self.prior) / (ess + PRIOR_STRENGTH)
@@ -128,7 +144,7 @@ class PredictionIndex:
             method = "version_prior"
             confidence = "low"
             sampled = (
-                self.sampler.sample(tuple(given.values()), self.prior)
+                self.sampler.sample(tuple(given.values()), self.prior, timeout=constraint_timeout)
                 if evidence and use_constraints and self.sampler else None
             )
             if sampled is not None:
@@ -203,9 +219,11 @@ class PredictionIndex:
 
     def predict(
         self, observations: Iterable[ObservedCell], remaining_digs: int | None = None, *,
-        use_constraints: bool = False, rollout: bool = False,
+        use_constraints: bool = False, use_exact_cover: bool = False, rollout: bool = False,
+        constraint_timeout: float = 0.060,
     ) -> dict:
         prediction, _ = self.estimate(
-            observations, remaining_digs, use_constraints=use_constraints, rollout=rollout
+            observations, remaining_digs, use_constraints=use_constraints, use_exact_cover=use_exact_cover,
+            rollout=rollout, constraint_timeout=constraint_timeout,
         )
         return prediction

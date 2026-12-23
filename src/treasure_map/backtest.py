@@ -8,6 +8,7 @@ import numpy as np
 
 from .catalog import DEFAULT_SOURCE, _write_json, layout_from_record, load_catalog
 from .constraints import ConstraintSampler
+from .exact_cover import ExactCoverSolver
 from .grid import COLS, CellComparer, board_for, read_rgb
 from .models import TreasureMapError
 from .prediction import CELL_COUNT, CROWN, ITEM_TYPES, ObservedCell, PredictionIndex
@@ -120,7 +121,10 @@ def _decision(
                 return int(unknown[np.argmax(scores[unknown])]), scores, True
         return int(rng.choice(unknown)), np.full(CELL_COUNT, 8 / CELL_COUNT), False
     prediction, probabilities = index.estimate(
-        observations, remaining_digs, use_constraints=strategy == "constraints", rollout=strategy == "rollout",
+        observations, remaining_digs,
+        use_constraints=strategy == "constraints",
+        use_exact_cover=strategy == "exact_cover",
+        rollout=strategy == "rollout",
         information_weight=weight if strategy == "information_gain" else 0.0,
     )
     recommended = prediction["recommendedCells"]
@@ -244,7 +248,10 @@ def run_backtest(
         (source / min(record["sources"])).is_file() for record in [*train, *test]
     ) else None
     index = PredictionIndex(
-        map(layout_from_record, train), model_version=catalog["model_version"], sampler=ConstraintSampler(train)
+        map(layout_from_record, train),
+        model_version=catalog["model_version"],
+        sampler=ConstraintSampler(train),
+        exact_cover=ExactCoverSolver(train),
     )
     output = {
         "modelVersion": catalog["model_version"], "trainLayouts": len(train),
@@ -262,7 +269,9 @@ def run_backtest(
             strategy: _replay(
                 index, test, strategy, digs, seed, reveal_item=reveal_item, information_weight=chosen, legacy=legacy
             )
-            for strategy in ("random", "prior", "template", "conditional", "constraints", "information_gain", "rollout")
+            for strategy in (
+                "random", "prior", "template", "conditional", "constraints", "exact_cover", "information_gain", "rollout"
+            )
         }
         result = {}
         for strategy, records in traces.items():

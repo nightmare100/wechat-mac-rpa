@@ -254,7 +254,7 @@ def test_predict_command_supports_optional_remaining_digs(tmp_path):
     flow, sent, _ = harness(tmp_path, service)
     flow.handle("群", [message(1, "藏宝图预测 8"), message(2, kind="image")])
     assert service.calls == [("predict", "2.png", 8)]
-    assert "剩余 8 刀（多步前瞻）" in sent[0][2]
+    assert "剩余 8 刀" in sent[0][2]
 
     flow.handle("群", [message(3, "藏宝图预测1"), message(4, kind="image")])
     assert service.calls[-1] == ("predict", "4.png", 1)

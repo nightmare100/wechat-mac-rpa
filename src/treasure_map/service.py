@@ -17,6 +17,7 @@ from .backtest import _replay, _split, _summarize
 from .catalog import DEFAULT_MODEL, DEFAULT_SOURCE, GAME_VERSION, build_catalog, layout_from_record, load_catalog, load_index
 from .constraints import ConstraintSampler
 from .dataset import scan_dataset
+from .exact_cover import ExactCoverSolver
 from .grid import file_sha256, read_rgb
 from .models import IMAGE_SUFFIXES, AddResult, CoveredTreasureMapError, TreasureMapError
 from .prediction import PredictionIndex
@@ -114,7 +115,9 @@ class NewVersionTreasureService:
             board.observations(),
             remaining_digs=remaining_digs,
             use_constraints=True,
-            rollout=True,
+            use_exact_cover=True,
+            rollout=False,
+            constraint_timeout=0.25,
         )
         return pixels, board, prediction
 
@@ -207,8 +210,9 @@ class NewVersionTreasureService:
                 map(layout_from_record, train),
                 model_version=catalog["model_version"],
                 sampler=ConstraintSampler(train),
+                exact_cover=ExactCoverSolver(train),
             )
-            traces = _replay(index, test, "constraints", _EVAL_DIGS, _EVAL_SEED, reveal_item=True)
+            traces = _replay(index, test, "exact_cover", _EVAL_DIGS, _EVAL_SEED, reveal_item=True)
             rate = _summarize(traces)["crownsPer100Digs"]
             return unique_layouts, float(rate)
         except (TreasureMapError, OSError, ValueError):
