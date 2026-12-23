@@ -219,3 +219,40 @@ def test_key_profile_uses_four_cell_l_shape_across_all_rotations():
     assert key_templates[90].cells == ((0, 0), (0, 1), (1, 1), (2, 1))
     assert key_templates[180].cells == ((0, 2), (1, 0), (1, 1), (1, 2))
     assert key_templates[270].cells == ((0, 0), (1, 0), (2, 0), (2, 1))
+
+
+def test_logically_complete_board_resolves_covered_items_and_forced_empty_cells():
+    # 8 crowns + 8 swords + 9 medium (keys) + 8 full chests + 1 partially covered chest
+    # leaves one extra covered cell (11, 9) which must be empty.
+    items = [
+        *(ItemPlacement("crown", 0, c, 0, ((0, c),), 0.01) for c in range(8)),
+        *(ItemPlacement("sword", 1, c, 0, ((1, c),), 0.01) for c in range(8)),
+        *(ItemPlacement("key", 2, c, 0, ((2, c),), 0.01) for c in range(9)),
+        *(ItemPlacement("chest", 3, c, 0, ((3, c),), 0.01) for c in range(8)),
+    ]
+    partial_chest = ItemPlacement(
+        "chest", 6, 7, 0, ((6, 7), (6, 8), (6, 9), (7, 7), (7, 8), (7, 9)), 0.02
+    )
+    board = StructuredBoard(
+        Board(0, 0, 100, 120),
+        tuple(items),
+        cover_candidates=((6, 7), (6, 9), (11, 9)),
+        conflicts=(),
+        inferred_items=(partial_chest,),
+    )
+    assert board.complete is True
+    assert len(board.resolved_items) == 34
+    matrix = board.matrix(complete=True)
+    assert matrix[6 * 10 + 7] == ITEM_CODES["chest"]
+    assert matrix[6 * 10 + 9] == ITEM_CODES["chest"]
+    assert matrix[11 * 10 + 9] == ITEM_CODES["empty"]
+
+    # Missing a crown makes the same covered board incomplete.
+    incomplete = StructuredBoard(
+        Board(0, 0, 100, 120),
+        tuple(items[1:]),
+        cover_candidates=((6, 7), (6, 9), (11, 9)),
+        conflicts=(),
+        inferred_items=(partial_chest,),
+    )
+    assert incomplete.complete is False

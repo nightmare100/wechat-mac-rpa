@@ -126,9 +126,12 @@ class NewVersionTreasureService:
         if suffix not in IMAGE_SUFFIXES:
             raise TreasureMapError(f"不支持的藏宝图图片格式：{source.suffix or '无扩展名'}")
         pixels = read_rgb(source)
-        observation = self._get_recognizer().board_recognizer.recognize(pixels)
+        recognizer = self._get_recognizer()
+        observation = recognizer.board_recognizer.recognize(pixels)
         if observation.cover_candidates:
-            raise CoveredTreasureMapError("该藏宝图未全开，不予收录")
+            board = recognizer.recognize(pixels)
+            if not board.complete:
+                raise CoveredTreasureMapError("该藏宝图未全开，不予收录")
 
         digest = file_sha256(source)
         self.source_dir.mkdir(parents=True, exist_ok=True)

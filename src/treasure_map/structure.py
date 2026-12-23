@@ -44,6 +44,15 @@ class ItemPlacement:
     template_error: float
 
 
+def _has_full_inventory(items: tuple[ItemPlacement, ...]) -> bool:
+    inventory = Counter(item.item_type for item in items)
+    return (
+        inventory["crown"] == inventory["sword"] == 8
+        and inventory["key"] + inventory["dice"] + inventory["anchor"] == 9
+        and inventory["chest"] + inventory["bow"] == 9
+    )
+
+
 @dataclass(frozen=True)
 class StructuredBoard:
     board: Board
@@ -54,19 +63,51 @@ class StructuredBoard:
     inferred_items: tuple[ItemPlacement, ...] = ()
 
     @property
+    def resolved_items(self) -> tuple[ItemPlacement, ...]:
+        """All full items plus unambiguous partial items that resolve covered cells."""
+        if not self.cover_candidates:
+            return self.items
+        if self.conflicts:
+            return ()
+        covers = set(self.cover_candidates)
+        occupied = {cell for item in self.items for cell in item.occupied_cells}
+        empties = set(self.empty_cells)
+        candidates = []
+        for item in self.inferred_items:
+            cells = set(item.occupied_cells)
+            if not (cells & covers) or not (cells - covers):
+                continue
+            if cells & occupied or cells & empties:
+                continue
+            candidates.append(item)
+        claims = Counter(cell for item in candidates for cell in item.occupied_cells)
+        if any(count > 1 for count in claims.values()):
+            return ()
+        return tuple(sorted(
+            (*self.items, *candidates),
+            key=lambda item: (item.row, item.col, item.item_type, item.rotation),
+        ))
+
+    @property
     def complete(self) -> bool:
-        # Inventory check for the supplied new-version dataset. A single missing
-        # or overlapping detection must go to review instead of filling blanks.
-        inventory = Counter(item.item_type for item in self.items)
-        return (
-            not self.cover_candidates and not self.conflicts
-            and inventory["crown"] == inventory["sword"] == 8
-            and inventory["key"] + inventory["dice"] + inventory["anchor"] == 9
-            and inventory["chest"] + inventory["bow"] == 9
-        )
+        # Inventory check for the supplied new-version dataset. A physically
+        # open board or a partially covered board whose full 34-item inventory
+        # is unambiguously determined (leaving any remaining covers forced empty)
+        # counts as complete; anything missing or conflicting goes to review.
+        if self.conflicts:
+            return False
+        if not self.cover_candidates:
+            return _has_full_inventory(self.items)
+        resolved = self.resolved_items
+        return bool(resolved) and _has_full_inventory(resolved)
 
     def matrix(self, complete: bool = False) -> tuple[int, ...]:
         cells = [ITEM_CODES["empty"] if complete else UNKNOWN] * (ROWS * COLS)
+        if complete and self.complete:
+            for item in self.resolved_items:
+                for row, col in item.occupied_cells:
+                    cells[row * COLS + col] = ITEM_CODES[item.item_type]
+            return tuple(cells)
         excluded = set(self.cover_candidates) | set(self.conflicts)
         for item in self.items:
             for row, col in item.occupied_cells:
@@ -237,6 +278,8 @@ def _find_partial_placements(
                 origin_c = col - sub.dx
                 cells = tuple((origin_r + dy, origin_c + dx) for dy, dx in sub.template.cells)
                 if not all(0 <= cr < ROWS and 0 <= cc < COLS for cr, cc in cells):
+                    continue
+                if not any(cell in covers for cell in cells):
                     continue
                 if any(cell in known_occupied for cell in cells):
                     continue

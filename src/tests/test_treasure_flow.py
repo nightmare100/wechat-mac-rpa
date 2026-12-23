@@ -335,10 +335,21 @@ def test_new_version_service_saves_to_target_and_refreshes_sqlite_every_ten_imag
     with pytest.raises(TreasureMapError, match="build-model"):
         service.predict_image(probe)
 
-    # Covered maps are rejected.
+    # Covered maps are rejected unless logically complete.
     recognizer.board_recognizer.covered = True
     with pytest.raises(CoveredTreasureMapError):
         service.add_image(probe)
+
+    # Logically complete covered maps (full 34-item inventory resolved) are accepted.
+    original_recognize = recognizer.recognize
+    recognizer.recognize = lambda image: type("CompleteBoard", (), {"complete": True})()
+    logically_complete = tmp_path / "logically_complete.png"
+    Image.new("RGB", (120, 140), (15, 25, 35)).save(logically_complete)
+    lc_result, lc_refreshed = service.add_image(logically_complete)
+    assert lc_result.status == "added"
+    assert lc_refreshed is False
+    lc_result.path.unlink()
+    recognizer.recognize = original_recognize
     recognizer.board_recognizer.covered = False
 
     # Add 9 distinct images: saved directly under source_dir, no SQLite refresh yet.

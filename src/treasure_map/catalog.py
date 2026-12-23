@@ -30,9 +30,10 @@ def _recognized(path: Path, recognizer: LayoutRecognizer) -> dict:
     try:
         result["source_hash"] = file_sha256(path)
         board = recognizer.recognize(read_rgb(path))
+        items = board.resolved_items if board.complete else board.items
         return {
             **result, "complete": board.complete,
-            "items": [asdict(item) for item in board.items],
+            "items": [asdict(item) for item in items],
             "cells": board.matrix(complete=board.complete),
             "cover_candidates": board.cover_candidates, "conflicts": board.conflicts,
         }
