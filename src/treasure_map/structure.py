@@ -25,7 +25,7 @@ _EMPTY_TILE = Path(__file__).with_name("assets") / "empty_tile.png"
 # masks describe the occupied cells, including rotations, independently of ink
 # that extends into adjacent cells.
 _PROFILES = (
-    ("key", (-71, -18), ((1, 1, 1),), 0.070, (0, 1, 2, 3)),
+    ("key", (-71, -43), ((1, 1, 1), (1, 0, 0)), 0.070, (0, 1, 2, 3)),
     ("sword", (-43, -25), ((1, 1),), 0.035, (0, 3)),
     ("anchor", (-48, -41), ((0, 1, 0), (1, 1, 1)), 0.055, (0, 1, 2, 3)),
     ("dice", (-40, -42), ((1, 1), (1, 1)), 0.045, (0,)),

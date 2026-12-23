@@ -203,3 +203,19 @@ def test_inferred_partial_items_exclude_covered_extension_cells_from_recommendat
     prediction = index.predict(board.observations())
     recommended = {(item["row"], item["col"]) for item in prediction["recommendedCells"]}
     assert not (recommended & set(chest_cells))
+
+
+def test_key_profile_uses_four_cell_l_shape_across_all_rotations():
+    from src.treasure_map.structure import _PROFILES, _load_templates
+
+    key_profile = next(profile for profile in _PROFILES if profile[0] == "key")
+    assert key_profile[1] == (-71, -43)
+    assert key_profile[2] == ((1, 1, 1), (1, 0, 0))
+    assert key_profile[4] == (0, 1, 2, 3)
+
+    key_templates = {t.rotation: t for t in _load_templates() if t.item_type == "key"}
+    assert set(key_templates) == {0, 90, 180, 270}
+    assert key_templates[0].cells == ((0, 0), (0, 1), (0, 2), (1, 0))
+    assert key_templates[90].cells == ((0, 0), (0, 1), (1, 1), (2, 1))
+    assert key_templates[180].cells == ((0, 2), (1, 0), (1, 1), (1, 2))
+    assert key_templates[270].cells == ((0, 0), (1, 0), (2, 0), (2, 1))
