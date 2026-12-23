@@ -26,6 +26,7 @@ from .structure import LayoutRecognizer, StructuredBoard
 _LOG = logging.getLogger(__name__)
 DEFAULT_DATABASE = Path(__file__).resolve().parents[2] / "data" / "treasure_map" / "observations.sqlite"
 DEFAULT_REFRESH_THRESHOLD = 10
+DEFAULT_ESTIMATED_POOL = 1000
 _EVAL_SEED = 20261222
 _EVAL_DIGS = 8
 
@@ -35,6 +36,8 @@ def format_refresh_report(
     after_layouts: int | None,
     before_rate: float | None,
     after_rate: float | None,
+    *,
+    estimated_pool: int | None = None,
 ) -> str:
     lines = ["新版藏宝图 SQLite 采样与预测模型已更新完成"]
     if before_layouts is not None and after_layouts is not None:
@@ -45,6 +48,10 @@ def format_refresh_report(
             lines.append(f"独立布局：{after_layouts} 组（本批均为已有布局，有助于稳固统计）")
     elif after_layouts is not None:
         lines.append(f"当前独立布局：{after_layouts} 组")
+
+    if after_layouts is not None and estimated_pool is not None and estimated_pool > 0:
+        ratio = min(100.0, 100.0 * after_layouts / estimated_pool)
+        lines.append(f"样本进度：{after_layouts} / 预估总样本 {estimated_pool}（样本比率：{ratio:.1f}%）")
 
     if before_rate is not None and after_rate is not None:
         delta = after_rate - before_rate
@@ -160,6 +167,38 @@ class NewVersionTreasureService:
                 continue
         return None
 
+    def sample_stats(self) -> dict[str, int]:
+        total = (
+            sum(
+                1 for path in self.source_dir.iterdir()
+                if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+            )
+            if self.source_dir.is_dir()
+            else 0
+        )
+        pending = self._pending_sqlite_count() if self.source_dir.is_dir() else 0
+        unique_layouts = None
+        estimated_pool = DEFAULT_ESTIMATED_POOL
+        if self.model_path.is_file():
+            try:
+                catalog = load_catalog(self.model_path)
+                layouts = catalog.get("layouts") or ()
+                unique_layouts = len(layouts)
+                f1 = sum(1 for item in layouts if len(item.get("sources") or ()) == 1)
+                f2 = sum(1 for item in layouts if len(item.get("sources") or ()) == 2)
+                if f2 > 0:
+                    estimated_pool = max(unique_layouts, round(unique_layouts + (f1 * f1) / (2.0 * f2)))
+            except (TreasureMapError, OSError, ValueError):
+                pass
+        collected = (unique_layouts + pending) if unique_layouts is not None else total
+        return {
+            "total_samples": total,
+            "collected_samples": collected,
+            "estimated_pool": estimated_pool,
+            "pending_refresh": pending,
+            "refresh_threshold": self.refresh_threshold,
+        }
+
     def _pending_sqlite_count(self) -> int:
         image_count = sum(
             1 for path in self.source_dir.iterdir()
@@ -245,7 +284,10 @@ class NewVersionTreasureService:
             _LOG.warning("重建新版预测模型失败，保留原模型", exc_info=True)
 
         after_layouts, after_rate = self._safe_measure_hit_rate()
-        report = format_refresh_report(before_layouts, after_layouts, before_rate, after_rate)
+        estimated_pool = self.sample_stats().get("estimated_pool") if after_layouts is not None else None
+        report = format_refresh_report(
+            before_layouts, after_layouts, before_rate, after_rate, estimated_pool=estimated_pool
+        )
         _LOG.info("新版藏宝图刷新完成：%s", report.replace("\n", " | "))
         if on_refresh_complete is not None:
             try:

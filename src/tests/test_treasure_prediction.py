@@ -352,3 +352,28 @@ def test_exact_cover_solver_enforces_observations_completed_items_and_repulsion(
     assert len(pred["recommendedCells"]) == 3
     rec_coords = {(c["row"], c["col"]) for c in pred["recommendedCells"]}
     assert not (rec_coords & {(0, 0), (0, 1), (2, 2), (3, 3)})
+
+    # Web server prediction helper uses exact_cover_ipf automatically when ready.
+    web_pred = server._predict(index, obs, 3, use_constraints=False)
+    assert web_pred["method"] == "exact_cover_ipf"
+
+
+def test_unique_missing_hidden_sword_completes_only_when_unambiguous():
+    items = [
+        *(ItemPlacement("crown", 0, c, 0, ((0, c),), 0.01) for c in range(8)),
+        *(ItemPlacement("sword", 1, c, 0, ((1, c),), 0.01) for c in range(7)),
+        *(ItemPlacement("key", 2, c, 0, ((2, c),), 0.01) for c in range(9)),
+        *(ItemPlacement("chest", 3, c, 0, ((3, c),), 0.01) for c in range(9)),
+    ]
+    # Unique adjacent pair (8, 6)-(9, 6) plus isolated cover (6, 2) -> completes cleanly.
+    unique_board = StructuredBoard(
+        Board(0, 0, 100, 120), tuple(items), cover_candidates=((6, 2), (8, 6), (9, 6)), conflicts=(),
+    )
+    assert unique_board.complete is True
+    assert len(unique_board.resolved_items) == 34
+
+    # Two disjoint adjacent pairs -> ambiguous, must stay incomplete.
+    ambiguous_board = StructuredBoard(
+        Board(0, 0, 100, 120), tuple(items), cover_candidates=((4, 6), (4, 7), (5, 9), (6, 9)), conflicts=(),
+    )
+    assert ambiguous_board.complete is False

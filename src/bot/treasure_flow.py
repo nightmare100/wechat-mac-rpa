@@ -95,9 +95,17 @@ class _AddOutcome:
     refreshed: bool = False
 
 
-def _format_add_batch(outcomes: list[_AddOutcome]) -> str:
+def _format_add_batch(outcomes: list[_AddOutcome], sample_stats: dict[str, int] | None = None) -> str:
     refreshed = any(item.refreshed for item in outcomes)
-    suffix = "（新增满 10 张，已触发 SQLite 采样数据更新）" if refreshed else ""
+    added = sum(1 for item in outcomes if item.kind == "added")
+    if refreshed:
+        suffix = "（新增满 10 张，已触发 SQLite 采样数据更新）"
+    elif added > 0 and sample_stats:
+        pending = int(sample_stats.get("pending_refresh") or 0)
+        threshold = int(sample_stats.get("refresh_threshold") or 0)
+        suffix = f"（待更新 {pending}/{threshold}）" if threshold > 0 else ""
+    else:
+        suffix = ""
     if len(outcomes) == 1:
         only = outcomes[0]
         if only.kind == "added":
@@ -224,7 +232,13 @@ class TreasureFlow:
     def _flush_add_batch(self, chat_name: str, key: tuple[str, str], outcomes: list[_AddOutcome]) -> bool:
         if not outcomes:
             return True
-        reply = _format_add_batch(outcomes)
+        sample_stats = None
+        if any(item.kind == "added" for item in outcomes) and hasattr(self.service, "sample_stats"):
+            try:
+                sample_stats = self.service.sample_stats()
+            except Exception:
+                _LOG.warning("读取藏宝图样本统计失败", exc_info=True)
+        reply = _format_add_batch(outcomes, sample_stats=sample_stats)
         if not self._deliver_text(chat_name, reply):
             return False
         for item in outcomes:

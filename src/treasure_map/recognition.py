@@ -137,7 +137,7 @@ def _lattice(locations: list[_CrownLocation], normalized_height: int) -> tuple[f
     dimensions = np.array([COLS, ROWS])
     # Exclude HUD decorations before inferring either lattice phase.
     near_board = np.all(
-        (points >= first - 24) & (points <= first + (dimensions - 1) * _EXPECTED_PITCH + 24),
+        (points >= first - 36) & (points <= first + (dimensions - 1) * _EXPECTED_PITCH + 36),
         axis=1,
     )
     points = points[near_board]

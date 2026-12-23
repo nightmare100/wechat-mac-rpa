@@ -44,10 +44,10 @@ class ExactCoverSolver:
         self,
         records: list[dict],
         *,
-        poly_smooth: float = 5.0,
+        poly_smooth: float = 2.5,
         crown_alpha: float = 5.0,
-        damping: float = 0.25,
-        max_iter: int = 60,
+        damping: float = 0.12,
+        max_iter: int = 80,
         tol: float = 1e-3,
         crown_repel: float = 0.25,
     ):
@@ -124,12 +124,13 @@ class ExactCoverSolver:
                     continue
                 pcells = tuple(sorted(r * COLS + c for r, c in item["occupied_cells"]))
                 j = placement_lookup.get((code, pcells))
-                if j is not None:
-                    p_counts[j] += 1.0
                 fcells = tuple(sorted(r * COLS + (COLS - 1 - c) for r, c in item["occupied_cells"]))
                 jf = placement_lookup.get((code, fcells))
-                if jf is not None:
-                    p_counts[jf] += 1.0
+                if j is not None and jf is not None:
+                    p_counts[j] += 0.5
+                    p_counts[jf] += 0.5
+                elif j is not None:
+                    p_counts[j] += 1.0
 
         w0 = np.ones(total, dtype=np.float64)
         w0[self.crown_idx] = (c_emp.ravel() * count + crown_alpha * (mean_crowns / CELL_COUNT)) / (count + crown_alpha)

@@ -185,6 +185,25 @@ def test_add_batch_sends_single_mixed_summary(tmp_path, monkeypatch):
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 6
 
 
+def test_add_batch_appends_pending_progress_and_refresh_report_includes_pool_ratio(tmp_path):
+    service = FakeService()
+    service.sample_stats = lambda: {
+        "total_samples": 599, "collected_samples": 409, "estimated_pool": 975,
+        "pending_refresh": 3, "refresh_threshold": 10,
+    }
+    flow, sent, _ = harness(tmp_path, service)
+    flow.handle("群", [message(1, "藏宝图添加")] + [message(i, kind="image") for i in range(2, 5)])
+
+    assert sent == [
+        ("text", "群", "已加入 3 张藏宝图（待更新 3/10）"),
+    ]
+
+    report = format_refresh_report(406, 412, 24.0, 24.3, estimated_pool=982)
+    assert "独立布局：406 → 412 组（+6）" in report
+    assert "样本进度：412 / 预估总样本 982（样本比率：42.0%）" in report
+    assert "离线回测单刀中冠率：24.0% → 24.3%（+0.3%）" in report
+
+
 def test_images_before_the_command_and_stickers_do_not_count(tmp_path):
     service = FakeService()
     flow, _, marked = harness(tmp_path, service)
