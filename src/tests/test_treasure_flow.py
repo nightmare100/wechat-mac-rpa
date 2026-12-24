@@ -179,7 +179,7 @@ def test_add_batch_sends_single_mixed_summary(tmp_path, monkeypatch):
     flow.handle("群", [message(1, "藏宝图添加")] + [message(i, kind="image") for i in range(2, 6)])
 
     assert sent == [
-        ("text", "群", "处理完成（共 4 张）：已加入 2 张藏宝图，已重复 1 张，未全开 1 张（新增满 10 张，已触发 SQLite 采样数据更新）"),
+        ("text", "群", "处理完成（共 4 张）：已加入 2 张藏宝图，已重复 1 张，未全开 1 张（新增满 50 张，已触发 SQLite 采样数据更新）"),
     ]
     assert [item[0] for item in marked] == [1, 2, 3, 4, 5]
     assert flow.sessions[("room@chatroom", "wx_a")].remaining == 6
@@ -289,7 +289,7 @@ def test_add_reports_duplicate_refresh_and_covered_rejection(tmp_path, monkeypat
     refreshed = FakeService(refreshed=True)
     flow, sent, _ = harness(tmp_path, refreshed)
     flow.handle("群", [message(1, "藏宝图添加"), message(2, kind="image")])
-    assert sent == [("text", "群", "已加入 1 张藏宝图（新增满 10 张，已触发 SQLite 采样数据更新）")]
+    assert sent == [("text", "群", "已加入 1 张藏宝图（新增满 50 张，已触发 SQLite 采样数据更新）")]
 
     covered = FakeService()
     monkeypatch.setattr(
@@ -493,6 +493,32 @@ def test_subprocess_refresh_isolates_scan_and_build_and_handles_timeout(tmp_path
     assert "scan" in calls[0][0] and calls[0][1] == 300
     assert "build-model" in calls[1][0] and calls[1][1] == 600
     assert len(notes) == 1
+
+    # When model.json exists, hit-rate eval also runs in an isolated subprocess (never in-process) and caches by version.
+    model_path = tmp_path / "model.json"
+    model_path.write_text(json.dumps({
+        "schema": 1, "game_version": "new_version", "model_version": "v-sub", "layouts": [],
+    }), encoding="utf-8")
+    calls.clear()
+    notes.clear()
+
+    def fake_run_with_eval(cmd, **kwargs):
+        calls.append((cmd, kwargs.get("timeout")))
+        if "eval-rate" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"modelVersion": "v-sub", "uniqueLayouts": 20, "hitRate": 23.4}', stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run_with_eval)
+    svc._run_sqlite_refresh(on_refresh_complete=notes.append)
+    assert len(calls) == 3
+    assert "eval-rate" in calls[2][0] and calls[2][1] == 180
+    assert any("23.4%" in text for text in notes)
+    # Second run with same model_version reuses cached hit rate without spawning eval-rate again.
+    calls.clear()
+    svc._run_sqlite_refresh(on_refresh_complete=notes.append)
+    assert len(calls) == 2
 
     calls.clear()
     notes.clear()

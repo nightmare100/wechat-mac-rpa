@@ -21,7 +21,7 @@ def main(argv: Sequence[str] | None = None, library: TreasureMapLibrary | None =
         if args.command in ("inspect", "scan"):
             print(json.dumps(_observe(args), ensure_ascii=False))
             return 0
-        if args.command in ("build-model", "backtest", "predict", "explore"):
+        if args.command in ("build-model", "backtest", "predict", "explore", "eval-rate"):
             print(json.dumps(_prediction_command(args), ensure_ascii=False))
             return 0
         active_library = library or TreasureMapLibrary(args.library, args.cache_dir)
@@ -73,6 +73,8 @@ def _parser() -> argparse.ArgumentParser:
     predict.add_argument("--remaining-digs", type=int)
     explore = commands.add_parser("explore", help="统计新版布局重复、对称和皇冠位置")
     explore.add_argument("--model", type=Path)
+    eval_rate = commands.add_parser("eval-rate", help="评估新版预测模型离线回测单刀中冠率")
+    eval_rate.add_argument("--model", type=Path)
     return parser
 
 
@@ -93,6 +95,12 @@ def _prediction_command(args: argparse.Namespace) -> dict:
     if args.command == "explore":
         catalog = load_catalog(args.model or DEFAULT_MODEL)
         return {"modelVersion": catalog["model_version"], **explore_catalog(catalog)}
+    if args.command == "eval-rate":
+        from .service import measure_model_hit_rate
+
+        model_path = args.model or DEFAULT_MODEL
+        version, layouts, rate = measure_model_hit_rate(model_path)
+        return {"modelVersion": version, "uniqueLayouts": layouts, "hitRate": rate}
     from .grid import read_rgb
     from .structure import LayoutRecognizer
 

@@ -107,11 +107,11 @@ class _AddOutcome:
 def _format_add_batch(outcomes: list[_AddOutcome], sample_stats: dict[str, int] | None = None) -> str:
     refreshed = any(item.refreshed for item in outcomes)
     added = sum(1 for item in outcomes if item.kind == "added")
+    threshold = int((sample_stats or {}).get("refresh_threshold") or 50)
     if refreshed:
-        suffix = "（新增满 10 张，已触发 SQLite 采样数据更新）"
+        suffix = f"（新增满 {threshold} 张，已触发 SQLite 采样数据更新）"
     elif added > 0 and sample_stats:
         pending = int(sample_stats.get("pending_refresh") or 0)
-        threshold = int(sample_stats.get("refresh_threshold") or 0)
         suffix = f"（待更新 {pending}/{threshold}）" if threshold > 0 else ""
     else:
         suffix = ""

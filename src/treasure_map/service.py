@@ -1,6 +1,7 @@
 """New-version treasure map prediction and catalog-intake service for bot use."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -28,12 +29,38 @@ from .structure import LayoutRecognizer, StructuredBoard
 _LOG = logging.getLogger(__name__)
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE = _PROJECT_ROOT / "data" / "treasure_map" / "observations.sqlite"
-DEFAULT_REFRESH_THRESHOLD = 10
+DEFAULT_REFRESH_THRESHOLD = 50
 DEFAULT_ESTIMATED_POOL = 1000
 _SCAN_TIMEOUT_SECONDS = 300
 _BUILD_TIMEOUT_SECONDS = 600
+_EVAL_TIMEOUT_SECONDS = 180
 _EVAL_SEED = 20261222
 _EVAL_DIGS = 8
+
+
+def measure_model_hit_rate(model_path: Path) -> tuple[str | None, int | None, float | None]:
+    """Measure offline exact-cover hit rate for a model file (safe to run in a dedicated subprocess)."""
+    if not model_path.is_file():
+        return None, None, None
+    try:
+        catalog = load_catalog(model_path)
+        model_version = catalog.get("model_version")
+        unique_layouts = len(catalog.get("layouts") or ())
+        train, _, test = _split(catalog, _EVAL_SEED)
+        index = PredictionIndex(
+            map(layout_from_record, train),
+            model_version=model_version or "unknown",
+            exact_cover=ExactCoverSolver(train),
+        )
+        traces = _replay(index, test, "exact_cover", _EVAL_DIGS, _EVAL_SEED, reveal_item=True)
+        rate = _summarize(traces)["crownsPer100Digs"]
+        return model_version, unique_layouts, float(rate)
+    except (TreasureMapError, OSError, ValueError):
+        try:
+            catalog = load_catalog(model_path)
+            return catalog.get("model_version"), len(catalog.get("layouts") or ()), None
+        except (TreasureMapError, OSError, ValueError):
+            return None, None, None
 
 
 def format_refresh_report(
@@ -98,6 +125,7 @@ class NewVersionTreasureService:
         self._recognizer = recognizer
         self._index_stamp: tuple[int, int] | None = None
         self._index: PredictionIndex | None = None
+        self._rate_cache: dict[str, float] = {}
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._refresh_thread: threading.Thread | None = None
@@ -262,28 +290,93 @@ class NewVersionTreasureService:
         self._run_sqlite_refresh(on_refresh_complete)
         return True
 
-    def _safe_measure_hit_rate(self) -> tuple[int | None, float | None]:
+    def _rate_cache_path(self) -> Path:
+        return self.model_path.with_suffix(".hit_rate.json")
+
+    def _read_model_meta(self) -> tuple[str | None, int | None]:
         if not self.model_path.is_file():
             return None, None
         try:
             catalog = load_catalog(self.model_path)
-            unique_layouts = len(catalog.get("layouts") or ())
-            train, _, test = _split(catalog, _EVAL_SEED)
-            index = PredictionIndex(
-                map(layout_from_record, train),
-                model_version=catalog["model_version"],
-                sampler=ConstraintSampler(train),
-                exact_cover=ExactCoverSolver(train),
-            )
-            traces = _replay(index, test, "exact_cover", _EVAL_DIGS, _EVAL_SEED, reveal_item=True)
-            rate = _summarize(traces)["crownsPer100Digs"]
-            return unique_layouts, float(rate)
+            return catalog.get("model_version"), len(catalog.get("layouts") or ())
         except (TreasureMapError, OSError, ValueError):
+            return None, None
+
+    def _get_cached_hit_rate(self, model_version: str | None) -> float | None:
+        if not model_version:
+            return None
+        if model_version in self._rate_cache:
+            return self._rate_cache[model_version]
+        cache_path = self._rate_cache_path()
+        if cache_path.is_file():
             try:
-                catalog = load_catalog(self.model_path)
-                return len(catalog.get("layouts") or ()), None
-            except (TreasureMapError, OSError, ValueError):
-                return None, None
+                payload = json.loads(cache_path.read_text(encoding="utf-8"))
+                if payload.get("model_version") == model_version and isinstance(payload.get("hit_rate"), (int, float)):
+                    rate = float(payload["hit_rate"])
+                    self._rate_cache[model_version] = rate
+                    return rate
+            except (OSError, ValueError):
+                pass
+        return None
+
+    def _store_cached_hit_rate(self, model_version: str | None, rate: float | None) -> None:
+        if not model_version or rate is None:
+            return
+        self._rate_cache[model_version] = float(rate)
+        try:
+            self._rate_cache_path().write_text(
+                json.dumps({"model_version": model_version, "hit_rate": float(rate)}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _safe_measure_hit_rate(self) -> tuple[int | None, float | None]:
+        version, layouts = self._read_model_meta()
+        if layouts is None:
+            return None, None
+        cached = self._get_cached_hit_rate(version)
+        if cached is not None:
+            return layouts, cached
+        if self.subprocess_refresh:
+            cmd = [sys.executable, "-m", "src.treasure_map", "eval-rate", "--model", str(self.model_path)]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(_PROJECT_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=_EVAL_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                _LOG.warning("新版藏宝图回测评估子进程超时（>%ds），跳过命中率统计", _EVAL_TIMEOUT_SECONDS)
+                return layouts, None
+            except OSError:
+                _LOG.warning("启动新版藏宝图回测评估子进程失败", exc_info=True)
+                return layouts, None
+            if proc.returncode != 0:
+                _LOG.warning(
+                    "新版藏宝图回测评估子进程失败（rc=%d）：%s",
+                    proc.returncode, (proc.stderr or proc.stdout or "").strip()[:300],
+                )
+                return layouts, None
+            try:
+                payload = json.loads((proc.stdout or "").strip() or "{}")
+                rate = payload.get("hitRate")
+                out_layouts = payload.get("uniqueLayouts", layouts)
+                out_version = payload.get("modelVersion", version)
+                if isinstance(rate, (int, float)):
+                    self._store_cached_hit_rate(out_version, float(rate))
+                    return out_layouts, float(rate)
+                return out_layouts, None
+            except ValueError:
+                _LOG.warning("新版藏宝图回测评估输出解析失败：%s", (proc.stdout or "").strip()[:200])
+                return layouts, None
+
+        measured_version, measured_layouts, rate = measure_model_hit_rate(self.model_path)
+        self._store_cached_hit_rate(measured_version, rate)
+        return measured_layouts, rate
 
     def _run_subprocess_step(self, args: list[str], *, label: str, timeout: int) -> bool:
         cmd = [sys.executable, "-m", "src.treasure_map", *args]
@@ -319,7 +412,8 @@ class NewVersionTreasureService:
             self.subprocess_refresh, self._pending_sqlite_count(),
         )
         try:
-            before_layouts, before_rate = self._safe_measure_hit_rate()
+            before_version, before_layouts = self._read_model_meta()
+            before_rate = self._get_cached_hit_rate(before_version) if self.subprocess_refresh else self._safe_measure_hit_rate()[1]
             if self.subprocess_refresh:
                 ok = self._run_subprocess_step(
                     [
