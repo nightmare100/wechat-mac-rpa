@@ -123,7 +123,8 @@ def _decision(
     prediction, probabilities = index.estimate(
         observations, remaining_digs,
         use_constraints=strategy == "constraints",
-        use_exact_cover=strategy == "exact_cover",
+        use_exact_cover=strategy in ("exact_cover", "template_hybrid"),
+        use_template_match=strategy == "template_hybrid",
         rollout=strategy == "rollout",
         information_weight=weight if strategy == "information_gain" else 0.0,
     )

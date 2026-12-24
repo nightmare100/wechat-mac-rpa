@@ -98,7 +98,7 @@ def _prediction_command(args: argparse.Namespace) -> dict:
 
     board = LayoutRecognizer().recognize(read_rgb(args.image))
     return load_index(args.model or DEFAULT_MODEL).predict(
-        board.observations(), args.remaining_digs, use_exact_cover=True
+        board.observations(), args.remaining_digs, use_exact_cover=True, use_template_match=True
     )
 
 

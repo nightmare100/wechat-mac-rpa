@@ -353,9 +353,87 @@ def test_exact_cover_solver_enforces_observations_completed_items_and_repulsion(
     rec_coords = {(c["row"], c["col"]) for c in pred["recommendedCells"]}
     assert not (rec_coords & {(0, 0), (0, 1), (2, 2), (3, 3)})
 
-    # Web server prediction helper uses exact_cover_ipf automatically when ready.
+    # Web server prediction helper uses template-first matching + exact_cover_ipf fallback when ready.
     web_pred = server._predict(index, obs, 3, use_constraints=False)
-    assert web_pred["method"] == "exact_cover_ipf"
+    assert web_pred["method"] in ("template_match", "template_blend")
+    assert web_pred["recommendedCells"][0] == {"row": 5, "col": 5}
+
+    unseen_obs = (
+        ObservedCell(0, 0, True, "empty", 0.95),
+        ObservedCell(0, 8, True, "empty", 0.95),
+    )
+    fallback_pred = server._predict(index, unseen_obs, 3, use_constraints=False)
+    assert fallback_pred["method"] == "exact_cover_ipf"
+    assert fallback_pred["templatePosterior"] == 0.0
+
+
+def test_template_match_prioritizes_catalog_and_falls_back_to_exact_cover_ipf():
+    from src.bot.treasure_flow import _format_prediction_reply
+    from src.treasure_map.exact_cover import ExactCoverSolver
+
+    def make_layout(identity, crowns, swords):
+        cells = [0] * CELL_COUNT
+        items = []
+        for r, c in crowns:
+            cells[r * 10 + c] = ITEM_CODES["crown"]
+            items.append({"item_type": "crown", "row": r, "col": c, "rotation": 0, "occupied_cells": [(r, c)]})
+        for occ in swords:
+            for r, c in occ:
+                cells[r * 10 + c] = ITEM_CODES["sword"]
+            items.append({
+                "item_type": "sword", "row": occ[0][0], "col": occ[0][1],
+                "rotation": 0 if occ[0][0] == occ[1][0] else 270, "occupied_cells": list(occ),
+            })
+        return {"layout_hash": identity, "cells": cells, "items": items, "sources": [f"{identity}.png"]}
+
+    records = [
+        make_layout("m1", [(2, 2), (7, 8)], [((0, 0), (0, 1)), ((4, 4), (4, 5))]),
+        make_layout("m2", [(1, 8), (9, 1)], [((0, 8), (0, 9)), ((6, 2), (6, 3))]),
+        make_layout("m3", [(3, 5), (8, 3)], [((2, 0), (3, 0)), ((5, 7), (5, 8))]),
+    ]
+    solver = ExactCoverSolver(records)
+    index = PredictionIndex(
+        [Layout(r["layout_hash"], tuple(r["cells"])) for r in records],
+        model_version="test-hybrid",
+        exact_cover=solver,
+        coverage_prior=0.55,
+    )
+
+    # Empty observations -> exact_cover_ipf prior
+    empty_pred = index.predict((), remaining_digs=3, use_exact_cover=True, use_template_match=True)
+    assert empty_pred["method"] == "exact_cover_ipf"
+    assert empty_pred["templatePosterior"] is None
+
+    # Strong evidence uniquely matching m1 -> template_match recommends remaining crown (7, 8)
+    matched_obs = (
+        ObservedCell(0, 0, True, "sword", 0.95),
+        ObservedCell(0, 1, True, "sword", 0.95),
+        ObservedCell(4, 4, True, "sword", 0.95),
+        ObservedCell(4, 5, True, "sword", 0.95),
+        ObservedCell(2, 2, True, "crown", 0.95),
+    )
+    matched_pred = index.predict(matched_obs, remaining_digs=3, use_exact_cover=True, use_template_match=True)
+    assert matched_pred["method"] == "template_match"
+    assert matched_pred["confidence"] == "high"
+    assert matched_pred["matchedMapCount"] == 1
+    assert matched_pred["templatePosterior"] >= 0.85
+    assert matched_pred["recommendedCells"][0] == {"row": 7, "col": 8}
+
+    dummy_board = StructuredBoard(Board(0, 0, 100, 120), (), ((7, 8),), ())
+    reply = _format_prediction_reply(dummy_board, matched_pred)
+    assert "命中图库模板" in reply
+    assert "第8行第9列" in reply
+
+    # Conflicting with all catalog templates -> automatic fallback to exact_cover_ipf
+    unseen_obs = (
+        ObservedCell(0, 0, True, "empty", 0.95),
+        ObservedCell(0, 8, True, "empty", 0.95),
+        ObservedCell(2, 0, True, "empty", 0.95),
+    )
+    unseen_pred = index.predict(unseen_obs, remaining_digs=3, use_exact_cover=True, use_template_match=True)
+    assert unseen_pred["method"] == "exact_cover_ipf"
+    assert unseen_pred["matchedMapCount"] == 0
+    assert unseen_pred["templatePosterior"] == 0.0
 
 
 def test_unique_missing_hidden_sword_completes_only_when_unambiguous():

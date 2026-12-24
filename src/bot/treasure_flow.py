@@ -70,11 +70,20 @@ def _format_prediction_reply(board, prediction: dict, remaining_digs: int | None
         f"{idx + 1}. 第{item['row'] + 1}行第{item['col'] + 1}列"
         for idx, item in enumerate(recommended)
     )
-    if prediction.get("method") == "exact_cover_ipf":
+    method = prediction.get("method")
+    posterior = prediction.get("templatePosterior")
+    matched = prediction.get("matchedMapCount", 0)
+    if method == "template_match":
+        conf_text = f"，置信度 {posterior * 100:.0f}%" if isinstance(posterior, (int, float)) else ""
+        detail = f"命中图库模板（相符布局 {matched} 组{conf_text}）"
+    elif method == "template_blend":
+        prob_text = f"，在库概率 {posterior * 100:.0f}%" if isinstance(posterior, (int, float)) else ""
+        detail = f"模板匹配 + 空间推理融合（相符布局 {matched} 组{prob_text}）"
+    elif method == "exact_cover_ipf":
         detail = "精确覆盖空间推理（结合已翻开物品与格局约束）"
-    elif prediction.get("method") == "historical_conditional":
-        detail = f"历史条件匹配（相符布局 {prediction.get('matchedMapCount', 0)} 组）"
-    elif prediction.get("method") == "experimental_constraints":
+    elif method == "historical_conditional":
+        detail = f"历史条件匹配（相符布局 {matched} 组）"
+    elif method == "experimental_constraints":
         detail = "空间约束推理（结合已翻开物品与空格）"
     else:
         detail = "相符布局不足，按位置先验排序"

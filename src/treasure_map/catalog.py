@@ -212,6 +212,19 @@ def explore_catalog(catalog: dict) -> dict:
     }
 
 
+def _estimate_coverage_prior(layouts: list[dict]) -> float:
+    unique_layouts = len(layouts)
+    if unique_layouts <= 0:
+        return 0.05
+    f1 = sum(1 for item in layouts if len(item.get("sources") or ()) == 1)
+    f2 = sum(1 for item in layouts if len(item.get("sources") or ()) == 2)
+    if f2 > 0:
+        estimated_pool = max(unique_layouts, round(unique_layouts + (f1 * f1) / (2.0 * f2)))
+    else:
+        estimated_pool = max(unique_layouts, 1000)
+    return min(0.95, max(0.05, unique_layouts / estimated_pool))
+
+
 def load_index(path: Path = DEFAULT_MODEL) -> PredictionIndex:
     from .constraints import ConstraintSampler
     from .exact_cover import ExactCoverSolver
@@ -222,4 +235,5 @@ def load_index(path: Path = DEFAULT_MODEL) -> PredictionIndex:
         model_version=data["model_version"],
         sampler=ConstraintSampler(data["layouts"]),
         exact_cover=ExactCoverSolver(data["layouts"]),
+        coverage_prior=_estimate_coverage_prior(data["layouts"]),
     )

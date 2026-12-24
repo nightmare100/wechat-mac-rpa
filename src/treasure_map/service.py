@@ -130,6 +130,7 @@ class NewVersionTreasureService:
             remaining_digs=remaining_digs,
             use_constraints=True,
             use_exact_cover=True,
+            use_template_match=True,
             rollout=False,
             constraint_timeout=0.25,
         )

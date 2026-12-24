@@ -47,6 +47,7 @@ class PredictionIndex:
         model_version: str,
         sampler: "ConstraintSampler | None" = None,
         exact_cover: "ExactCoverSolver | None" = None,
+        coverage_prior: float | None = None,
     ):
         self.layouts = tuple(layouts)
         if not self.layouts:
@@ -60,6 +61,10 @@ class PredictionIndex:
         self.model_version = model_version
         self.sampler = sampler
         self.exact_cover = exact_cover
+        if coverage_prior is None:
+            self.coverage_prior = min(0.85, max(0.05, len(self.layouts) / 1000.0))
+        else:
+            self.coverage_prior = min(0.99, max(0.01, float(coverage_prior)))
         self.cells = np.asarray([layout.cells for layout in self.layouts], dtype=np.int8)
         self.weights = np.asarray([layout.weight for layout in self.layouts], dtype=np.float64)
         self.crowns = self.cells == CROWN
@@ -70,11 +75,63 @@ class PredictionIndex:
         counts = self.crowns.T @ self.weights
         background = counts.sum() / (self.weights.sum() * CELL_COUNT)
         self.prior = (counts + PRIOR_STRENGTH * background) / (self.weights.sum() + PRIOR_STRENGTH)
+        total_weight = float(self.weights.sum())
+        self._cell_item_prob = np.vstack([
+            ((self._by_cell[code].T @ self.weights) + 1.0) / (total_weight + len(ITEM_TYPES))
+            for code in range(len(ITEM_TYPES))
+        ])
+        self._crown_marginal = (counts + 1.0) / (total_weight + 2.0)
+
+    def _new_map_likelihood(self, given: dict[int, ObservedCell]) -> float:
+        """Estimate P(observations | unseen map) grouping adjacent same-item cells into blocks."""
+        active = {
+            cell: obs for cell, obs in given.items()
+            if obs.revealed and obs.confidence > 0
+        }
+        visited: set[int] = set()
+        log_prob = 0.0
+        for cell, obs in active.items():
+            if cell in visited:
+                continue
+            if obs.item_type is None:
+                visited.add(cell)
+                p = float(1.0 - self._crown_marginal[cell])
+                p_eff = p if obs.confidence >= 0.9 else p + (1.0 - p) * (1.0 - obs.confidence)
+                log_prob += float(np.log(max(p_eff, 1e-6)))
+                continue
+            code = ITEM_CODES[obs.item_type]
+            component = [cell]
+            visited.add(cell)
+            if obs.item_type not in ("crown", "empty"):
+                queue = [cell]
+                while queue:
+                    current = queue.pop()
+                    row, col = divmod(current, COLS)
+                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nr, nc = row + dr, col + dc
+                        if 0 <= nr < ROWS and 0 <= nc < COLS:
+                            neighbor = nr * COLS + nc
+                            if (
+                                neighbor not in visited
+                                and neighbor in active
+                                and active[neighbor].item_type == obs.item_type
+                            ):
+                                visited.add(neighbor)
+                                component.append(neighbor)
+                                queue.append(neighbor)
+            block_probs = []
+            for member in component:
+                p = float(self._cell_item_prob[code, member])
+                conf = active[member].confidence
+                p_eff = p if conf >= 0.9 else p + (1.0 - p) * (1.0 - conf)
+                block_probs.append(p_eff)
+            log_prob += float(np.log(max(min(block_probs), 1e-9)))
+        return float(np.exp(log_prob))
 
     def estimate(
         self, observations: Iterable[ObservedCell], remaining_digs: int | None = None, *,
-        use_constraints: bool = False, use_exact_cover: bool = False, information_weight: float = 0.0,
-        rollout: bool = False, constraint_timeout: float = 0.060,
+        use_constraints: bool = False, use_exact_cover: bool = False, use_template_match: bool = False,
+        information_weight: float = 0.0, rollout: bool = False, constraint_timeout: float = 0.060,
     ) -> tuple[dict, np.ndarray]:
         if remaining_digs is not None and remaining_digs < 0:
             raise TreasureMapError("剩余挖掘次数不能小于 0")
@@ -120,14 +177,35 @@ class PredictionIndex:
         matched = int(np.count_nonzero(weights)) if evidence else 0
         ess = float(weights.sum() ** 2 / (weights @ weights)) if matched else None
         info: np.ndarray | None = None
+        template_posterior: float | None = None
         solved = (
             self.exact_cover.solve(tuple(given.values()))
             if use_exact_cover and self.exact_cover is not None else None
         )
         if solved is not None:
-            probabilities = solved
-            method = "exact_cover_ipf"
-            confidence = "medium" if evidence else "low"
+            if use_template_match and evidence and matched > 0:
+                p_e_lib = float(weights.sum() / self.weights.sum())
+                p_e_new = self._new_map_likelihood(given)
+                pi = self.coverage_prior
+                denom = pi * p_e_lib + (1.0 - pi) * p_e_new
+                template_posterior = (pi * p_e_lib / denom) if denom > 0 else 0.0
+                p_lib = (self.crowns.T @ weights) / weights.sum()
+                probabilities = template_posterior * p_lib + (1.0 - template_posterior) * solved
+                if template_posterior >= 0.85:
+                    method = "template_match"
+                    confidence = "high"
+                elif template_posterior >= 0.15:
+                    method = "template_blend"
+                    confidence = "high" if template_posterior >= 0.70 else "medium"
+                else:
+                    method = "exact_cover_ipf"
+                    confidence = "medium"
+            else:
+                if use_template_match and evidence:
+                    template_posterior = 0.0
+                probabilities = solved
+                method = "exact_cover_ipf"
+                confidence = "medium" if evidence else "low"
         elif ess is not None and ess >= MIN_CONDITIONAL_ESS:
             conditional = (self.crowns.T @ weights) / weights.sum()
             # Shrink sparse conditional estimates towards the version prior.
@@ -192,6 +270,7 @@ class PredictionIndex:
             "cells": cells,
             "matchedMapCount": matched,
             "effectiveSampleSize": ess,
+            "templatePosterior": template_posterior,
             "confidence": confidence if order else "unavailable",
             "recommendedCells": [{"row": cell // COLS, "col": cell % COLS} for cell in order[:recommendation_count]],
             "modelVersion": self.model_version,
@@ -219,11 +298,11 @@ class PredictionIndex:
 
     def predict(
         self, observations: Iterable[ObservedCell], remaining_digs: int | None = None, *,
-        use_constraints: bool = False, use_exact_cover: bool = False, rollout: bool = False,
-        constraint_timeout: float = 0.060,
+        use_constraints: bool = False, use_exact_cover: bool = False, use_template_match: bool = False,
+        rollout: bool = False, constraint_timeout: float = 0.060,
     ) -> dict:
         prediction, _ = self.estimate(
             observations, remaining_digs, use_constraints=use_constraints, use_exact_cover=use_exact_cover,
-            rollout=rollout, constraint_timeout=constraint_timeout,
+            use_template_match=use_template_match, rollout=rollout, constraint_timeout=constraint_timeout,
         )
         return prediction

@@ -97,7 +97,10 @@ def _predict_cached(
     rollout: bool = False,
 ) -> dict:
     if getattr(getattr(index, "exact_cover", None), "ready", False):
-        return index.predict(observations, remaining_digs, use_constraints=False, use_exact_cover=True, rollout=rollout)
+        return index.predict(
+            observations, remaining_digs, use_constraints=False,
+            use_exact_cover=True, use_template_match=True, rollout=rollout,
+        )
     return index.predict(observations, remaining_digs, use_constraints=False, rollout=rollout)
 
 
@@ -109,7 +112,7 @@ def _predict(
         if getattr(getattr(index, "exact_cover", None), "ready", False):
             return index.predict(
                 observations, remaining_digs, use_constraints=True, use_exact_cover=True,
-                rollout=rollout, constraint_timeout=0.25,
+                use_template_match=True, rollout=rollout, constraint_timeout=0.25,
             )
         return index.predict(
             observations, remaining_digs, use_constraints=True, rollout=rollout, constraint_timeout=0.25
