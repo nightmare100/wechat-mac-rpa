@@ -145,20 +145,6 @@ def render_observation(pixels, observation: BoardObservation, target: Path) -> N
     image.save(target, format="PNG")
 
 
-def _load_font(size: int):
-    for candidate in (
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/System/Library/Fonts/SFNS.ttf",
-    ):
-        if Path(candidate).is_file():
-            try:
-                return ImageFont.truetype(candidate, size=size)
-            except OSError:
-                continue
-    return ImageFont.load_default()
-
-
 def render_prediction_image(
     pixels, structured: StructuredBoard, prediction: dict, target: Path
 ) -> None:

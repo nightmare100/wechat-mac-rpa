@@ -436,6 +436,73 @@ def test_template_match_prioritizes_catalog_and_falls_back_to_exact_cover_ipf():
     assert unseen_pred["templatePosterior"] == 0.0
 
 
+def test_template_match_handles_soft_confidence_single_error_tolerance_and_all_crowns():
+    from src.treasure_map.exact_cover import ExactCoverSolver
+
+    def make_layout(identity, crowns, swords):
+        cells = [0] * CELL_COUNT
+        items = []
+        for r, c in crowns:
+            cells[r * 10 + c] = ITEM_CODES["crown"]
+            items.append({"item_type": "crown", "row": r, "col": c, "rotation": 0, "occupied_cells": [(r, c)]})
+        for occ in swords:
+            for r, c in occ:
+                cells[r * 10 + c] = ITEM_CODES["sword"]
+            items.append({
+                "item_type": "sword", "row": occ[0][0], "col": occ[0][1],
+                "rotation": 0 if occ[0][0] == occ[1][0] else 270, "occupied_cells": list(occ),
+            })
+        return {"layout_hash": identity, "cells": cells, "items": items, "sources": [f"{identity}.png"]}
+
+    m1_crowns = [(2, 2), (7, 8), (8, 1), (9, 4), (10, 7), (11, 2)]
+    records = [
+        make_layout("m1", m1_crowns, [((0, 0), (0, 1)), ((3, 3), (3, 4)), ((5, 5), (5, 6))]),
+        make_layout("m2", [(1, 8), (9, 1), (4, 1), (6, 8), (10, 2), (11, 9)], [((0, 8), (0, 9)), ((6, 2), (6, 3)), ((7, 4), (7, 5))]),
+        make_layout("m3", [(3, 5), (8, 3), (1, 1), (4, 8), (9, 9), (11, 5)], [((2, 0), (3, 0)), ((5, 7), (5, 8)), ((8, 6), (8, 7))]),
+    ]
+    solver = ExactCoverSolver(records)
+    index = PredictionIndex(
+        [Layout(r["layout_hash"], tuple(r["cells"])) for r in records],
+        model_version="test-tolerance",
+        exact_cover=solver,
+        coverage_prior=0.58,
+    )
+
+    # 1) Soft-confidence (0.80) inferred observations only -> matchedMapCount reports effective 1, not all 3.
+    soft_obs = (
+        ObservedCell(0, 0, True, "sword", 0.80),
+        ObservedCell(0, 1, True, "sword", 0.80),
+        ObservedCell(3, 3, True, "sword", 0.80),
+        ObservedCell(3, 4, True, "sword", 0.80),
+    )
+    soft_pred = index.predict(soft_obs, use_exact_cover=True, use_template_match=True)
+    assert soft_pred["matchedMapCount"] == 1
+    assert soft_pred["method"] in ("template_match", "template_blend")
+
+    # 2) Single misrecognized cell alongside strong matching evidence still recovers m1.
+    noisy_obs = (
+        ObservedCell(0, 0, True, "sword", 0.95),
+        ObservedCell(0, 1, True, "sword", 0.95),
+        ObservedCell(3, 3, True, "sword", 0.95),
+        ObservedCell(3, 4, True, "sword", 0.95),
+        ObservedCell(5, 5, True, "sword", 0.95),
+        ObservedCell(5, 6, True, "sword", 0.95),
+        ObservedCell(2, 2, True, "crown", 0.95),
+        ObservedCell(11, 9, True, "sword", 0.95),  # 1 spurious misrecognition
+    )
+    noisy_pred = index.predict(noisy_obs, use_exact_cover=True, use_template_match=True)
+    assert noisy_pred["method"] == "template_match"
+    assert noisy_pred["matchedMapCount"] == 1
+    # 3) All 5 remaining crowns of m1 are returned when remaining_digs is not capped.
+    remaining_m1 = {(r, c) for r, c in m1_crowns if (r, c) != (2, 2)}
+    recommended_coords = {(c["row"], c["col"]) for c in noisy_pred["recommendedCells"]}
+    assert recommended_coords == remaining_m1
+
+    # Respects explicit remaining_digs cap even on template_match.
+    capped = index.predict(noisy_obs, remaining_digs=2, use_exact_cover=True, use_template_match=True)
+    assert len(capped["recommendedCells"]) == 2
+
+
 def test_unique_missing_hidden_sword_completes_only_when_unambiguous():
     items = [
         *(ItemPlacement("crown", 0, c, 0, ((0, c),), 0.01) for c in range(8)),

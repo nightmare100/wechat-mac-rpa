@@ -82,51 +82,121 @@ class PredictionIndex:
         ])
         self._crown_marginal = (counts + 1.0) / (total_weight + 2.0)
 
-    def _new_map_likelihood(self, given: dict[int, ObservedCell]) -> float:
-        """Estimate P(observations | unseen map) grouping adjacent same-item cells into blocks."""
+    def _evidence_blocks(self, given: dict[int, ObservedCell]) -> list[tuple[str | None, list[int]]]:
+        """Group active revealed observations into independent item blocks."""
         active = {
             cell: obs for cell, obs in given.items()
             if obs.revealed and obs.confidence > 0
         }
         visited: set[int] = set()
-        log_prob = 0.0
+        blocks: list[tuple[str | None, list[int]]] = []
         for cell, obs in active.items():
             if cell in visited:
                 continue
-            if obs.item_type is None:
+            if obs.item_type is None or obs.item_type in ("crown", "empty"):
                 visited.add(cell)
-                p = float(1.0 - self._crown_marginal[cell])
-                p_eff = p if obs.confidence >= 0.9 else p + (1.0 - p) * (1.0 - obs.confidence)
-                log_prob += float(np.log(max(p_eff, 1e-6)))
+                blocks.append((obs.item_type, [cell]))
                 continue
-            code = ITEM_CODES[obs.item_type]
             component = [cell]
             visited.add(cell)
-            if obs.item_type not in ("crown", "empty"):
-                queue = [cell]
-                while queue:
-                    current = queue.pop()
-                    row, col = divmod(current, COLS)
-                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                        nr, nc = row + dr, col + dc
-                        if 0 <= nr < ROWS and 0 <= nc < COLS:
-                            neighbor = nr * COLS + nc
-                            if (
-                                neighbor not in visited
-                                and neighbor in active
-                                and active[neighbor].item_type == obs.item_type
-                            ):
-                                visited.add(neighbor)
-                                component.append(neighbor)
-                                queue.append(neighbor)
+            queue = [cell]
+            while queue:
+                current = queue.pop()
+                row, col = divmod(current, COLS)
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = row + dr, col + dc
+                    if 0 <= nr < ROWS and 0 <= nc < COLS:
+                        neighbor = nr * COLS + nc
+                        if (
+                            neighbor not in visited
+                            and neighbor in active
+                            and active[neighbor].item_type == obs.item_type
+                        ):
+                            visited.add(neighbor)
+                            component.append(neighbor)
+                            queue.append(neighbor)
+            blocks.append((obs.item_type, component))
+        return blocks
+
+    def _template_match_posterior(
+        self, given: dict[int, ObservedCell]
+    ) -> tuple[np.ndarray, float, int]:
+        """Compute symmetric block-level template weights, posterior P(in_lib | E), and effective match count."""
+        blocks = self._evidence_blocks(given)
+        if not blocks:
+            return self.weights.copy(), 0.0, 0
+
+        block_weights = self.weights.copy()
+        mismatches = np.zeros(len(self.layouts), dtype=np.int32)
+        log_p_new = 0.0
+        has_evidence = False
+
+        for item_type, component in blocks:
+            if item_type is None:
+                cell = component[0]
+                conf = given[cell].confidence
+                eps = 0.02 if conf >= 0.9 else max(0.02, 1.0 - conf)
+                has_evidence = True
+                bad = self.crowns[:, cell]
+                mismatches[bad] += 1
+                block_weights[bad] *= eps
+                p = float(1.0 - self._crown_marginal[cell])
+                p_eff = p + (1.0 - p) * eps
+                log_p_new += float(np.log(max(p_eff, 1e-6)))
+                continue
+
+            code = ITEM_CODES[item_type]
+            known = np.ones(len(self.layouts), dtype=bool)
+            all_match = np.ones(len(self.layouts), dtype=bool)
+            for cell in component:
+                cell_known = np.ones(len(self.layouts), dtype=bool) if code == CROWN else self.typed[:, cell]
+                known &= cell_known
+                all_match &= self._by_cell[code][:, cell]
+            if not known.any():
+                continue
+            has_evidence = True
+            max_conf = max(given[cell].confidence for cell in component)
+            eps = 0.02 if max_conf >= 0.9 else max(0.02, 1.0 - max_conf)
+            bad = known & ~all_match
+            mismatches[bad] += 1
+            block_weights[bad] *= eps
+
             block_probs = []
-            for member in component:
-                p = float(self._cell_item_prob[code, member])
-                conf = active[member].confidence
-                p_eff = p if conf >= 0.9 else p + (1.0 - p) * (1.0 - conf)
-                block_probs.append(p_eff)
-            log_prob += float(np.log(max(min(block_probs), 1e-9)))
-        return float(np.exp(log_prob))
+            for cell in component:
+                p = float(self._cell_item_prob[code, cell])
+                cell_conf = given[cell].confidence
+                cell_eps = 0.02 if cell_conf >= 0.9 else max(0.02, 1.0 - cell_conf)
+                block_probs.append(p + (1.0 - p) * cell_eps)
+            log_p_new += float(np.log(max(min(block_probs), 1e-9)))
+
+        if not has_evidence:
+            return self.weights.copy(), 0.0, 0
+
+        min_mismatch = int(mismatches.min())
+        # Allow at most 1 mismatched evidence block only when enough independent blocks (>= 4) exist.
+        max_allowed_mismatch = 1 if len(blocks) >= 4 else 0
+        if min_mismatch > max_allowed_mismatch:
+            return np.zeros_like(self.weights), 0.0, 0
+
+        eligible = mismatches <= max_allowed_mismatch
+        active_weights = np.where(eligible, block_weights, 0.0)
+        weight_sum = float(active_weights.sum())
+        if weight_sum <= 0:
+            return np.zeros_like(self.weights), 0.0, 0
+
+        p_e_lib = weight_sum / float(self.weights.sum())
+        p_e_new = float(np.exp(log_p_new))
+        pi = self.coverage_prior
+        denom = pi * p_e_lib + (1.0 - pi) * p_e_new
+        posterior = (pi * p_e_lib / denom) if denom > 0 else 0.0
+
+        # Effective matched layout count: layouts achieving the best mismatch count (0 if exact, 1 if tolerated).
+        effective_matched = int(np.count_nonzero(mismatches == min_mismatch)) if (
+            min_mismatch == 0 or posterior >= 0.15
+        ) else 0
+        if min_mismatch > 0 and posterior < 0.15:
+            return np.zeros_like(self.weights), 0.0, 0
+        return active_weights, posterior, effective_matched
 
     def estimate(
         self, observations: Iterable[ObservedCell], remaining_digs: int | None = None, *,
@@ -183,26 +253,27 @@ class PredictionIndex:
             if use_exact_cover and self.exact_cover is not None else None
         )
         if solved is not None:
-            if use_template_match and evidence and matched > 0:
-                p_e_lib = float(weights.sum() / self.weights.sum())
-                p_e_new = self._new_map_likelihood(given)
-                pi = self.coverage_prior
-                denom = pi * p_e_lib + (1.0 - pi) * p_e_new
-                template_posterior = (pi * p_e_lib / denom) if denom > 0 else 0.0
-                p_lib = (self.crowns.T @ weights) / weights.sum()
-                probabilities = template_posterior * p_lib + (1.0 - template_posterior) * solved
-                if template_posterior >= 0.85:
-                    method = "template_match"
-                    confidence = "high"
-                elif template_posterior >= 0.15:
-                    method = "template_blend"
-                    confidence = "high" if template_posterior >= 0.70 else "medium"
+            if use_template_match and evidence:
+                tpl_weights, template_posterior, matched = self._template_match_posterior(given)
+                if matched > 0 and tpl_weights.sum() > 0:
+                    ess = float(tpl_weights.sum() ** 2 / (tpl_weights @ tpl_weights))
+                    p_lib = (self.crowns.T @ tpl_weights) / tpl_weights.sum()
+                    probabilities = template_posterior * p_lib + (1.0 - template_posterior) * solved
+                    if template_posterior >= 0.85:
+                        method = "template_match"
+                        confidence = "high"
+                    elif template_posterior >= 0.15:
+                        method = "template_blend"
+                        confidence = "high" if template_posterior >= 0.70 else "medium"
+                    else:
+                        method = "exact_cover_ipf"
+                        confidence = "medium"
                 else:
+                    ess = None
+                    probabilities = solved
                     method = "exact_cover_ipf"
                     confidence = "medium"
             else:
-                if use_template_match and evidence:
-                    template_posterior = 0.0
                 probabilities = solved
                 method = "exact_cover_ipf"
                 confidence = "medium" if evidence else "low"
@@ -250,7 +321,14 @@ class PredictionIndex:
             if information_weight:
                 scores += information_weight * info
         order = [] if sufficient_crowns else sorted(available, key=lambda cell: (-scores[cell], cell))
-        recommendation_count = min(3, remaining_digs) if remaining_digs is not None else 3
+        if remaining_digs is not None:
+            max_recommendations = 8 if method == "template_match" else 3
+            recommendation_count = min(max_recommendations, remaining_digs)
+        elif method == "template_match":
+            high_prob_crowns = sum(1 for cell in available if scores[cell] >= 0.85)
+            recommendation_count = max(3, min(8, high_prob_crowns))
+        else:
+            recommendation_count = 3
         cells = []
         for cell in range(CELL_COUNT):
             row, col = divmod(cell, COLS)
