@@ -5,6 +5,8 @@ import logging
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import closing
@@ -24,9 +26,12 @@ from .prediction import PredictionIndex
 from .structure import LayoutRecognizer, StructuredBoard
 
 _LOG = logging.getLogger(__name__)
-DEFAULT_DATABASE = Path(__file__).resolve().parents[2] / "data" / "treasure_map" / "observations.sqlite"
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DATABASE = _PROJECT_ROOT / "data" / "treasure_map" / "observations.sqlite"
 DEFAULT_REFRESH_THRESHOLD = 10
 DEFAULT_ESTIMATED_POOL = 1000
+_SCAN_TIMEOUT_SECONDS = 300
+_BUILD_TIMEOUT_SECONDS = 600
 _EVAL_SEED = 20261222
 _EVAL_DIGS = 8
 
@@ -81,6 +86,7 @@ class NewVersionTreasureService:
         database_path: Path = DEFAULT_DATABASE,
         refresh_threshold: int = DEFAULT_REFRESH_THRESHOLD,
         async_refresh: bool = True,
+        subprocess_refresh: bool | None = None,
         recognizer: LayoutRecognizer | None = None,
     ):
         self.source_dir = Path(source_dir)
@@ -88,6 +94,7 @@ class NewVersionTreasureService:
         self.database_path = Path(database_path)
         self.refresh_threshold = max(1, int(refresh_threshold))
         self.async_refresh = async_refresh
+        self.subprocess_refresh = (async_refresh and recognizer is None) if subprocess_refresh is None else subprocess_refresh
         self._recognizer = recognizer
         self._index_stamp: tuple[int, int] | None = None
         self._index: PredictionIndex | None = None
@@ -200,6 +207,8 @@ class NewVersionTreasureService:
         }
 
     def _pending_sqlite_count(self) -> int:
+        if not self.source_dir.is_dir():
+            return 0
         image_count = sum(
             1 for path in self.source_dir.iterdir()
             if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
@@ -261,39 +270,96 @@ class NewVersionTreasureService:
             except (TreasureMapError, OSError, ValueError):
                 return None, None
 
+    def _run_subprocess_step(self, args: list[str], *, label: str, timeout: int) -> bool:
+        cmd = [sys.executable, "-m", "src.treasure_map", *args]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(_PROJECT_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            _LOG.error("新版藏宝图 %s 子进程超时（>%ds），已中止", label, timeout)
+            return False
+        except OSError:
+            _LOG.exception("启动新版藏宝图 %s 子进程失败", label)
+            return False
+        if proc.returncode != 0:
+            _LOG.error(
+                "新版藏宝图 %s 子进程失败（rc=%d）：%s",
+                label, proc.returncode, (proc.stderr or proc.stdout or "").strip()[:400],
+            )
+            return False
+        _LOG.info("新版藏宝图 %s 子进程完成：%s", label, (proc.stdout or "").strip()[:300])
+        return True
+
     def _run_sqlite_refresh(
         self, on_refresh_complete: Callable[[str], None] | None = None
     ) -> None:
-        before_layouts, before_rate = self._safe_measure_hit_rate()
-        try:
-            summary = scan_dataset(
-                self.source_dir,
-                self.database_path,
-                GAME_VERSION,
-                self._get_recognizer().board_recognizer,
-                workers=2,
-            )
-            _LOG.info("新版藏宝图 SQLite 采样数据已更新：%s", summary)
-        except (TreasureMapError, OSError, sqlite3.Error):
-            _LOG.exception("新版藏宝图 SQLite 采样数据更新失败")
-            return
-
-        try:
-            build_catalog(self.source_dir, self.model_path, workers=4)
-        except (TreasureMapError, OSError):
-            _LOG.warning("重建新版预测模型失败，保留原模型", exc_info=True)
-
-        after_layouts, after_rate = self._safe_measure_hit_rate()
-        estimated_pool = self.sample_stats().get("estimated_pool") if after_layouts is not None else None
-        report = format_refresh_report(
-            before_layouts, after_layouts, before_rate, after_rate, estimated_pool=estimated_pool
+        _LOG.info(
+            "新版藏宝图后台刷新开始（subprocess=%s, pending=%d）",
+            self.subprocess_refresh, self._pending_sqlite_count(),
         )
-        _LOG.info("新版藏宝图刷新完成：%s", report.replace("\n", " | "))
-        if on_refresh_complete is not None:
-            try:
-                on_refresh_complete(report)
-            except Exception:
-                _LOG.exception("发送藏宝图采样更新通知失败")
+        try:
+            before_layouts, before_rate = self._safe_measure_hit_rate()
+            if self.subprocess_refresh:
+                ok = self._run_subprocess_step(
+                    [
+                        "scan", str(self.source_dir),
+                        "--game-version", GAME_VERSION,
+                        "--database", str(self.database_path),
+                        "--workers", "2",
+                    ],
+                    label="SQLite 采样",
+                    timeout=_SCAN_TIMEOUT_SECONDS,
+                )
+                if not ok:
+                    return
+                self._run_subprocess_step(
+                    [
+                        "build-model",
+                        "--source", str(self.source_dir),
+                        "--output", str(self.model_path),
+                        "--workers", "4",
+                    ],
+                    label="模型重建",
+                    timeout=_BUILD_TIMEOUT_SECONDS,
+                )
+            else:
+                try:
+                    summary = scan_dataset(
+                        self.source_dir,
+                        self.database_path,
+                        GAME_VERSION,
+                        self._get_recognizer().board_recognizer,
+                        workers=2,
+                    )
+                    _LOG.info("新版藏宝图 SQLite 采样数据已更新：%s", summary)
+                except (TreasureMapError, OSError, sqlite3.Error):
+                    _LOG.exception("新版藏宝图 SQLite 采样数据更新失败")
+                    return
+
+                try:
+                    build_catalog(self.source_dir, self.model_path, workers=4)
+                except (TreasureMapError, OSError):
+                    _LOG.warning("重建新版预测模型失败，保留原模型", exc_info=True)
+
+            after_layouts, after_rate = self._safe_measure_hit_rate()
+            estimated_pool = self.sample_stats().get("estimated_pool") if after_layouts is not None else None
+            report = format_refresh_report(
+                before_layouts, after_layouts, before_rate, after_rate, estimated_pool=estimated_pool
+            )
+            _LOG.info("新版藏宝图刷新完成：%s", report.replace("\n", " | "))
+            if on_refresh_complete is not None:
+                try:
+                    on_refresh_complete(report)
+                except Exception:
+                    _LOG.exception("发送藏宝图采样更新通知失败")
+        except Exception:
+            _LOG.exception("新版藏宝图后台刷新发生未预期异常")
 
     @staticmethod
     def _copy_atomic(source: Path, target: Path) -> None:

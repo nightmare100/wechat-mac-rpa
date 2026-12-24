@@ -467,3 +467,39 @@ def test_session_expires_after_three_minutes_of_inactivity(tmp_path, monkeypatch
     assert flow.handle("群", [message(3, kind="image")]) is False
     assert service.calls == [("add", "2.png")]
     assert ("room@chatroom", "wx_a") not in flow.sessions
+
+
+def test_subprocess_refresh_isolates_scan_and_build_and_handles_timeout(tmp_path, monkeypatch):
+    import subprocess
+    from src.treasure_map import service as service_mod
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs.get("timeout")))
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(service_mod.subprocess, "run", fake_run)
+    svc = NewVersionTreasureService(
+        source_dir=tmp_path / "src",
+        model_path=tmp_path / "model.json",
+        database_path=tmp_path / "obs.sqlite",
+        async_refresh=False,
+        subprocess_refresh=True,
+    )
+    notes = []
+    svc._run_sqlite_refresh(on_refresh_complete=notes.append)
+    assert len(calls) == 2
+    assert "scan" in calls[0][0] and calls[0][1] == 300
+    assert "build-model" in calls[1][0] and calls[1][1] == 600
+    assert len(notes) == 1
+
+    calls.clear()
+    notes.clear()
+    monkeypatch.setattr(
+        service_mod.subprocess,
+        "run",
+        lambda cmd, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, 300)),
+    )
+    svc._run_sqlite_refresh(on_refresh_complete=notes.append)
+    assert notes == []
