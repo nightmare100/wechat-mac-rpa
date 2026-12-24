@@ -178,7 +178,7 @@ class PredictionIndex:
         if min_mismatch > max_allowed_mismatch:
             return np.zeros_like(self.weights), 0.0, 0
 
-        eligible = mismatches <= max_allowed_mismatch
+        eligible = mismatches == min_mismatch
         active_weights = np.where(eligible, block_weights, 0.0)
         weight_sum = float(active_weights.sum())
         if weight_sum <= 0:
