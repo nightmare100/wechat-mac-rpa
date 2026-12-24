@@ -206,25 +206,39 @@ class NewVersionTreasureService:
             "refresh_threshold": self.refresh_threshold,
         }
 
+    @staticmethod
+    def _is_sha256_hex(value: str) -> bool:
+        return len(value) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+
     def _pending_sqlite_count(self) -> int:
         if not self.source_dir.is_dir():
             return 0
-        image_count = sum(
-            1 for path in self.source_dir.iterdir()
-            if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
-        )
-        indexed_count = 0
+        indexed: set[str] = set()
         if self.database_path.is_file():
             try:
                 with closing(sqlite3.connect(self.database_path)) as conn:
-                    row = conn.execute(
-                        "SELECT COUNT(*) FROM board_observations WHERE game_version = ?",
-                        (GAME_VERSION,),
-                    ).fetchone()
-                    indexed_count = int(row[0]) if row else 0
+                    indexed = {
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT source_hash FROM board_observations WHERE game_version = ?",
+                            (GAME_VERSION,),
+                        )
+                    }
             except sqlite3.Error:
                 _LOG.warning("读取 SQLite 采样计数失败：%s", self.database_path, exc_info=True)
-        return max(0, image_count - indexed_count)
+        pending_hashes: set[str] = set()
+        for path in self.source_dir.iterdir():
+            if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            digest = path.stem.lower() if self._is_sha256_hex(path.stem) else None
+            if digest is None:
+                try:
+                    digest = file_sha256(path)
+                except TreasureMapError:
+                    continue
+            if digest not in indexed:
+                pending_hashes.add(digest)
+        return len(pending_hashes)
 
     def _maybe_refresh_sqlite(
         self, *, on_refresh_complete: Callable[[str], None] | None = None

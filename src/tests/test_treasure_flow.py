@@ -503,3 +503,28 @@ def test_subprocess_refresh_isolates_scan_and_build_and_handles_timeout(tmp_path
     )
     svc._run_sqlite_refresh(on_refresh_complete=notes.append)
     assert notes == []
+
+
+def test_pending_sqlite_count_ignores_stale_rows_from_deleted_files(tmp_path):
+    source_dir = tmp_path / "src"
+    source_dir.mkdir()
+    db_path = tmp_path / "obs.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE board_observations (game_version TEXT, source_hash TEXT, source_path TEXT, observation_json TEXT, recognition_error TEXT)"
+        )
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO board_observations VALUES (?, ?, ?, ?, ?)",
+                ("new_version", f"{i:064x}", str(source_dir / f"deleted_{i}.png"), "{}", None),
+            )
+    for i in range(2):
+        Image.new("RGB", (20, 20), (i * 50, 10, 10)).save(source_dir / f"new_{i}.png")
+
+    svc = NewVersionTreasureService(
+        source_dir=source_dir,
+        model_path=tmp_path / "model.json",
+        database_path=db_path,
+        async_refresh=False,
+    )
+    assert svc._pending_sqlite_count() == 2
