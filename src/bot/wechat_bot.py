@@ -243,14 +243,76 @@ class WeChatBot:
             self.global_store.mark_replied,
         )
 
+    _TREASURE_MIN_SHORT_EDGE = 400
+    _TREASURE_MIN_LONG_EDGE = 500
+    _TREASURE_RETRY_WAIT_SECONDS = 5.0
+
+    @classmethod
+    def _is_treasure_thumbnail(cls, data: bytes) -> tuple[bool, tuple[int, int] | None]:
+        from io import BytesIO
+        from PIL import Image
+
+        try:
+            with Image.open(BytesIO(data)) as img:
+                width, height = img.size
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            return False, None
+        short_edge, long_edge = min(width, height), max(width, height)
+        return (short_edge < cls._TREASURE_MIN_SHORT_EDGE or long_edge < cls._TREASURE_MIN_LONG_EDGE), (width, height)
+
+    def _refresh_treasure_message(self, message: ChatMessage) -> ChatMessage:
+        recent_fn = getattr(self.perception, "recent_group_messages", None)
+        if not callable(recent_fn) or not message.chatroom_id:
+            return message
+        start_time = max(0, (message.create_time or 0) - 60)
+        try:
+            refreshed = recent_fn(message.chatroom_id, start_time)
+        except Exception:
+            return message
+        for candidate in refreshed:
+            if message.server_id not in (None, "", "0") and candidate.server_id == message.server_id:
+                return candidate
+            if message.local_id is not None and candidate.local_id == message.local_id:
+                return candidate
+        return message
+
     def _fetch_treasure_image(self, message: ChatMessage):
+        from src.treasure_map.models import LowResolutionImageError
+
         client = getattr(self.perception, "client", None)
         if not message.media_url or client is None or not hasattr(client, "read_bytes"):
             return None
-        try:
-            data = client.read_bytes(message.media_url)
-        except TraceMemoError:
-            return None
+
+        current = message
+        data = None
+        last_size: tuple[int, int] | None = None
+        for attempt in range(2):
+            if attempt > 0:
+                if hasattr(self, "logger"):
+                    self.logger.info(
+                        "[Treasure] 检测到缩略图 (%s)，等待 %.0f 秒后重试拉取原图",
+                        f"{last_size[0]}x{last_size[1]}" if last_size else "unknown",
+                        self._TREASURE_RETRY_WAIT_SECONDS,
+                    )
+                time.sleep(self._TREASURE_RETRY_WAIT_SECONDS)
+                current = self._refresh_treasure_message(message)
+                if not current.media_url:
+                    return None
+            try:
+                data = client.read_bytes(current.media_url)
+            except TraceMemoError:
+                return None
+            is_thumb, last_size = self._is_treasure_thumbnail(data)
+            if not is_thumb:
+                break
+        else:
+            if hasattr(self, "logger"):
+                self.logger.warning(
+                    "[Treasure] 重试后仍为缩略图 (%s)，停止处理",
+                    f"{last_size[0]}x{last_size[1]}" if last_size else "unknown",
+                )
+            raise LowResolutionImageError("当前只读到缩略图，请稍等几秒或发送原图后重试")
+
         suffix = ".png"
         if data.startswith(b"\xff\xd8"):
             suffix = ".jpg"
@@ -258,7 +320,7 @@ class WeChatBot:
             suffix = ".webp"
         folder = Path(__file__).resolve().parents[2] / "data" / "treasure_map" / "inbox"
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f"{message.server_id or message.local_id or 'image'}{suffix}"
+        target = folder / f"{current.server_id or current.local_id or 'image'}{suffix}"
         target.write_bytes(data)
         return target
 

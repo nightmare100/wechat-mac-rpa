@@ -20,6 +20,10 @@ class CoverTemplateError(TreasureMapError):
     """Cover templates are missing or unreadable."""
 
 
+class LowResolutionImageError(TreasureMapError):
+    """Fetched image is only a low-resolution thumbnail and cannot be reliably recognized."""
+
+
 @dataclass(frozen=True)
 class FeatureSet:
     source: Path

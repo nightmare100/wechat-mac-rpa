@@ -8,7 +8,12 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from src.models.base import ActionResult, ChatMessage, SenderType
-from src.treasure_map.models import CoverTemplateError, CoveredTreasureMapError, TreasureMapError
+from src.treasure_map.models import (
+    CoverTemplateError,
+    CoveredTreasureMapError,
+    LowResolutionImageError,
+    TreasureMapError,
+)
 from src.treasure_map.overlay import render_prediction_image
 from src.utils.chat_utils import _normalize_chat_name
 
@@ -122,12 +127,13 @@ def _format_add_batch(outcomes: list[_AddOutcome], sample_stats: dict[str, int] 
         return only.detail
     counts = {
         kind: sum(1 for item in outcomes if item.kind == kind)
-        for kind in ("added", "duplicate", "covered", "error", "unreadable")
+        for kind in ("added", "duplicate", "covered", "low_res", "error", "unreadable")
     }
     labels = (
         ("added", "已加入", "张藏宝图"),
         ("duplicate", "已重复", "张"),
         ("covered", "未全开", "张"),
+        ("low_res", "缩略图跳过", "张"),
         ("error", "处理失败", "张"),
         ("unreadable", "读取失败", "张"),
     )
@@ -193,28 +199,36 @@ class TreasureFlow:
         return handled
 
     def _consume_image(self, chat_name: str, message: ChatMessage, session: _Session) -> bool:
-        fetched = self.fetch_image(message)
-        path = Path(fetched) if fetched else None
+        path = None
+        low_res = False
         try:
+            fetched = self.fetch_image(message)
+            path = Path(fetched) if fetched else None
             if path is None:
                 reply = "这张图片读不到"
                 sent = self._deliver_text(chat_name, reply)
             else:
                 reply, sent = self._predict(chat_name, path, session.remaining_digs)
+        except LowResolutionImageError as exc:
+            low_res = True
+            reply = str(exc)
+            sent = self._deliver_text(chat_name, reply)
         finally:
             if path is not None:
                 path.unlink(missing_ok=True)
         if not sent:
             return False
         self.mark_replied(chat_name, message, reply)
-        session.remaining -= 1
+        if not low_res:
+            session.remaining -= 1
         session.expires_at = monotonic() + _SESSION_TTL_SECONDS
         return True
 
     def _process_add_image(self, chat_name: str, message: ChatMessage) -> _AddOutcome:
-        fetched = self.fetch_image(message)
-        path = Path(fetched) if fetched else None
+        path = None
         try:
+            fetched = self.fetch_image(message)
+            path = Path(fetched) if fetched else None
             if path is None:
                 return _AddOutcome(message, "unreadable", "这张图片读不到")
             if hasattr(self.service, "add_image"):
@@ -225,6 +239,8 @@ class TreasureFlow:
                     result, refreshed = self.service.add_image(path)
             else:
                 result, refreshed = self.service.add(path), False
+        except LowResolutionImageError as exc:
+            return _AddOutcome(message, "low_res", str(exc))
         except CoveredTreasureMapError as exc:
             return _AddOutcome(message, "covered", str(exc))
         except CoverTemplateError as exc:

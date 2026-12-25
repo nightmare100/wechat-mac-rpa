@@ -554,3 +554,95 @@ def test_pending_sqlite_count_ignores_stale_rows_from_deleted_files(tmp_path):
         async_refresh=False,
     )
     assert svc._pending_sqlite_count() == 2
+
+
+def test_fetch_treasure_image_retries_once_after_5s_and_rejects_persistent_thumbnail(tmp_path, monkeypatch):
+    from io import BytesIO
+    import pytest
+    from src.bot.wechat_bot import WeChatBot
+    from src.treasure_map.models import LowResolutionImageError
+
+    def png_bytes(size):
+        buf = BytesIO()
+        Image.new("RGB", size, (40, 50, 60)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    thumb_bytes = png_bytes((150, 260))
+    hd_bytes = png_bytes((900, 1400))
+
+    sleeps = []
+    monkeypatch.setattr("src.bot.wechat_bot.time.sleep", sleeps.append)
+
+    class FakeClient:
+        def __init__(self, mapping):
+            self.mapping = mapping
+            self.calls = []
+
+        def read_bytes(self, url):
+            self.calls.append(url)
+            return self.mapping[url]
+
+    class FakePerception:
+        def __init__(self, client, refreshed_msg):
+            self.client = client
+            self.refreshed_msg = refreshed_msg
+
+        def recent_group_messages(self, chatroom_id, start_time):
+            return [self.refreshed_msg]
+
+    # Case 1: First fetch returns thumbnail, retry after 5s refreshes media_url and gets HD image.
+    bot = WeChatBot.__new__(WeChatBot)
+    msg1 = message(10, kind="image")
+    msg1.media_url = "/media/thumb"
+    msg1.server_id = "srv10"
+    refreshed_hd = message(10, kind="image")
+    refreshed_hd.media_url = "/media/hd"
+    refreshed_hd.server_id = "srv10"
+    client1 = FakeClient({"/media/thumb": thumb_bytes, "/media/hd": hd_bytes})
+    bot.perception = FakePerception(client1, refreshed_hd)
+
+    fetched = bot._fetch_treasure_image(msg1)
+    try:
+        assert fetched is not None and fetched.is_file()
+        assert sleeps == [5.0]
+        assert client1.calls == ["/media/thumb", "/media/hd"]
+    finally:
+        if fetched is not None:
+            fetched.unlink(missing_ok=True)
+
+    # Case 2: Retry still returns thumbnail -> raises LowResolutionImageError and stops.
+    sleeps.clear()
+    refreshed_still_thumb = message(11, kind="image")
+    refreshed_still_thumb.media_url = "/media/thumb2"
+    refreshed_still_thumb.server_id = "srv11"
+    msg2 = message(11, kind="image")
+    msg2.media_url = "/media/thumb1"
+    msg2.server_id = "srv11"
+    client2 = FakeClient({"/media/thumb1": thumb_bytes, "/media/thumb2": thumb_bytes})
+    bot.perception = FakePerception(client2, refreshed_still_thumb)
+
+    with pytest.raises(LowResolutionImageError):
+        bot._fetch_treasure_image(msg2)
+    assert sleeps == [5.0]
+    assert client2.calls == ["/media/thumb1", "/media/thumb2"]
+
+
+def test_treasure_flow_handles_low_resolution_thumbnail_without_consuming_predict_quota(tmp_path):
+    from src.treasure_map.models import LowResolutionImageError
+
+    service = FakeService()
+    flow, sent, marked = harness(tmp_path, service)
+    flow.fetch_image = lambda msg: (_ for _ in ()).throw(
+        LowResolutionImageError("当前只读到缩略图，请稍等几秒或发送原图后重试")
+    )
+
+    flow.handle("群", [message(1, "藏宝图预测"), message(2, kind="image")])
+    assert service.calls == []
+    assert sent == [("text", "群", "当前只读到缩略图，请稍等几秒或发送原图后重试")]
+    assert flow.sessions[("room@chatroom", "wx_a")].remaining == 3
+    assert marked[1][0] == 2
+
+    sent.clear()
+    flow.handle("群", [message(3, "藏宝图添加"), message(4, kind="image")])
+    assert service.calls == []
+    assert sent == [("text", "群", "当前只读到缩略图，请稍等几秒或发送原图后重试")]
