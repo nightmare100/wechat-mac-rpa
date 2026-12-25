@@ -626,6 +626,38 @@ def test_fetch_treasure_image_retries_once_after_5s_and_rejects_persistent_thumb
     assert sleeps == [5.0]
     assert client2.calls == ["/media/thumb1", "/media/thumb2"]
 
+    # Case 3: First read raises TraceMemoError (file not downloaded yet), retry after 5s succeeds.
+    from src.perception.tracememo_pipeline import TraceMemoError
+
+    sleeps.clear()
+    msg3 = message(12, kind="image")
+    msg3.media_url = "/media/missing"
+    msg3.server_id = "srv12"
+    refreshed_ok = message(12, kind="image")
+    refreshed_ok.media_url = "/media/hd12"
+    refreshed_ok.server_id = "srv12"
+
+    class FlakyClient:
+        def __init__(self):
+            self.calls = []
+
+        def read_bytes(self, url):
+            self.calls.append(url)
+            if url == "/media/missing":
+                raise TraceMemoError("not ready")
+            return hd_bytes
+
+    client3 = FlakyClient()
+    bot.perception = FakePerception(client3, refreshed_ok)
+    fetched3 = bot._fetch_treasure_image(msg3)
+    try:
+        assert fetched3 is not None and fetched3.is_file()
+        assert sleeps == [5.0]
+        assert client3.calls == ["/media/missing", "/media/hd12"]
+    finally:
+        if fetched3 is not None:
+            fetched3.unlink(missing_ok=True)
+
 
 def test_treasure_flow_handles_low_resolution_thumbnail_without_consuming_predict_quota(tmp_path):
     from src.treasure_map.models import LowResolutionImageError

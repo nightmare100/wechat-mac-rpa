@@ -286,12 +286,13 @@ class WeChatBot:
         current = message
         data = None
         last_size: tuple[int, int] | None = None
+        last_reason = ""
         for attempt in range(2):
             if attempt > 0:
                 if hasattr(self, "logger"):
                     self.logger.info(
-                        "[Treasure] 检测到缩略图 (%s)，等待 %.0f 秒后重试拉取原图",
-                        f"{last_size[0]}x{last_size[1]}" if last_size else "unknown",
+                        "[Treasure] %s，等待 %.0f 秒后重试拉取原图",
+                        last_reason,
                         self._TREASURE_RETRY_WAIT_SECONDS,
                     )
                 time.sleep(self._TREASURE_RETRY_WAIT_SECONDS)
@@ -300,12 +301,23 @@ class WeChatBot:
                     return None
             try:
                 data = client.read_bytes(current.media_url)
-            except TraceMemoError:
-                return None
+            except TraceMemoError as exc:
+                data = None
+                last_reason = f"读取图片失败 ({exc})"
+                continue
+            if not data:
+                data = None
+                last_reason = "读取到空图片"
+                continue
             is_thumb, last_size = self._is_treasure_thumbnail(data)
             if not is_thumb:
                 break
+            last_reason = f"检测到缩略图 ({last_size[0]}x{last_size[1]})" if last_size else "检测到缩略图"
         else:
+            if data is None:
+                if hasattr(self, "logger"):
+                    self.logger.warning("[Treasure] 重试后仍无法读取图片（%s）", last_reason)
+                return None
             if hasattr(self, "logger"):
                 self.logger.warning(
                     "[Treasure] 重试后仍为缩略图 (%s)，停止处理",

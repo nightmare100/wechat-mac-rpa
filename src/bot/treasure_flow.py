@@ -245,7 +245,8 @@ class TreasureFlow:
             return _AddOutcome(message, "covered", str(exc))
         except CoverTemplateError as exc:
             return _AddOutcome(message, "error", str(exc))
-        except TreasureMapError:
+        except TreasureMapError as exc:
+            _LOG.warning("藏宝图添加处理失败（msg=%s）：%s", message.server_id or message.local_id, exc)
             return _AddOutcome(message, "error", "这张藏宝图处理失败")
         finally:
             if path is not None:
