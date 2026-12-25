@@ -4,7 +4,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.action.voice_sender import MOODS, VoiceSender, build_tts_input, find_audiotoolbox_index, wav_seconds
+from src.action.voice_sender import (
+    MOODS,
+    VoiceSender,
+    build_fish_tts_payload,
+    build_tts_input,
+    find_audiotoolbox_index,
+    normalize_provider,
+    parse_fish_reference_id,
+    wav_seconds,
+)
 
 
 def _wav(seconds: float) -> bytes:
@@ -171,3 +180,126 @@ def test_last_pressed_reset_when_synthesis_fails():
     s.synthesize = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("tts down"))
     assert not s.send("好").success
     assert s.last_pressed is False
+
+
+def test_normalize_provider_and_aliases():
+    assert normalize_provider(None) == "dashscope"
+    assert normalize_provider("") == "dashscope"
+    assert normalize_provider("qwen") == "dashscope"
+    assert normalize_provider("FISH") == "fish"
+    assert normalize_provider("fish-audio") == "fish"
+    with pytest.raises(ValueError):
+        normalize_provider("unknown")
+
+
+def test_parse_fish_reference_id():
+    assert parse_fish_reference_id("") is None
+    assert parse_fish_reference_id(None) is None
+    assert parse_fish_reference_id("vid1") == "vid1"
+    assert parse_fish_reference_id("vid1, vid2 ") == ["vid1", "vid2"]
+    assert parse_fish_reference_id(["v1", "v2"]) == ["v1", "v2"]
+
+
+def test_build_fish_payload_preserves_drama3_cues_and_speaker_tags():
+    raw = "[bright, showing off] 这就是书房！<whisper>别告诉房东。</whisper>"
+    p = build_fish_tts_payload(raw, mood="撒娇", voice_id="v1", rate=1.1, temperature=1.0, top_p=0.9)
+    assert p["text"] == raw  # 已有 [..] 开头时不重复包裹
+    assert p["reference_id"] == "v1"
+    assert p["format"] == "wav"
+    assert p["prosody"] == {"speed": 1.1}
+    assert p["temperature"] == 1.0 and p["top_p"] == 0.9
+
+    multi = "<|speaker:0|>[sighs] 你好\n<|speaker:1|>[calm] 嗯"
+    p2 = build_fish_tts_payload(multi, mood="开心", voice_id="v0,v1")
+    assert p2["text"] == multi
+    assert p2["reference_id"] == ["v0", "v1"]
+
+
+def test_build_fish_payload_adds_mood_and_style_for_plain_text():
+    p = build_fish_tts_payload("大宝，讨厌", mood="撒娇", style="尾音拖长一点", volume=-3.0, seed=123)
+    assert p["text"] == "[撒娇的语气，声音软软的；尾音拖长一点] 大宝，讨厌"
+    assert p["prosody"] == {"volume": -3.0}
+    assert "seed" not in p
+    assert "reference_id" not in p
+
+
+@pytest.mark.parametrize("kw", [{"rate": 2.5}, {"volume": 30}, {"temperature": 1.5}, {"top_p": -0.1}])
+def test_build_fish_payload_out_of_range_rejected(kw):
+    with pytest.raises(ValueError):
+        build_fish_tts_payload("你好", **kw)
+
+
+def test_voice_sender_fish_synthesize_request_and_response(monkeypatch):
+    monkeypatch.setenv("FISH_API_KEY", "fk-test")
+    monkeypatch.setenv("FISH_API_BASE", "https://api.fish.audio/")
+    monkeypatch.setenv("FISH_TTS_MODEL", "drama-3")
+    monkeypatch.setenv("FISH_VOICE_ID", "voice-abc")
+
+    wav_bytes = _wav(1.5)
+    captured = {}
+
+    class FakeHttp:
+        def post(self, url, json, headers):
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return SimpleNamespace(status_code=200, content=wav_bytes, text="")
+
+    sender = VoiceSender(run=FakeRun(), key=lambda _: None, sleep=lambda _: None, http=FakeHttp(), provider="fish")
+    out = sender.synthesize("[warm] 你好呀", temperature=1.0, top_p=0.9)
+    assert out == wav_bytes
+    assert captured["url"] == "https://api.fish.audio/v1/tts"
+    assert captured["headers"]["Authorization"] == "Bearer fk-test"
+    assert captured["headers"]["model"] == "drama-3"
+    assert captured["json"]["reference_id"] == "voice-abc"
+    assert captured["json"]["text"] == "[warm] 你好呀"
+
+
+def test_voice_sender_fish_missing_key_raises(monkeypatch):
+    monkeypatch.delenv("FISH_API_KEY", raising=False)
+    sender = VoiceSender(run=FakeRun(), key=lambda _: None, sleep=lambda _: None, http=object(), provider="fish")
+    with pytest.raises(RuntimeError, match="FISH_API_KEY"):
+        sender.synthesize("你好")
+
+
+def test_send_voice_cli_fish_dry_run_with_file_and_out(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "send_voice.py"
+    spec = importlib.util.spec_from_file_location("send_voice_cli", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    script_file = tmp_path / "line.txt"
+    script_file.write_text("[bright] 你好呀", encoding="utf-8")
+    out_wav = tmp_path / "out.wav"
+    wav_bytes = _wav(1.0)
+    calls = {}
+
+    class DummySender:
+        def __init__(self, provider=None, model=None, voice_id=None):
+            calls["init"] = (provider, model, voice_id)
+            self.fish_model = model or "drama-3"
+            self.model = model or ""
+
+        def synthesize(self, text, mood, **tune):
+            calls["synth"] = (text, mood, tune)
+            return wav_bytes
+
+    monkeypatch.setattr(mod, "VoiceSender", DummySender)
+    rc = mod.main([
+        "--file", str(script_file),
+        "--provider", "fish",
+        "--model", "drama-3",
+        "--voice", "v1,v2",
+        "--temperature", "1.0",
+        "--top-p", "0.9",
+        "--dry-run",
+        "--no-play",
+        "-o", str(out_wav),
+    ])
+    assert rc == 0
+    assert out_wav.read_bytes() == wav_bytes
+    assert calls["init"] == ("fish", "drama-3", "v1,v2")
+    assert calls["synth"] == ("[bright] 你好呀", "平静", {"temperature": 1.0, "top_p": 0.9})
