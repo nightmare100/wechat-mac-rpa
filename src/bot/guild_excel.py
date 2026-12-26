@@ -428,20 +428,37 @@ def _is_low_res_image(width: int, height: int) -> bool:
     return False
 
 
-def _prepare_workbook(request, command, perception, directory, *, skill=_SKILL):
+_IMAGE_RETRY_WAITS = (3, 5, 10)
+
+
+def _prepare_workbook(
+    request, command, perception, directory, *, skill=_SKILL, focus_chat=None, chat_name: str = ""
+):
     if not (skill / "SKILL.md").is_file() or not (skill / "scripts/export.py").is_file():
         raise GuildExcelError("本机缺少 guild-monster-excel 技能。")
     window_minutes = request.window_minutes
     window_seconds = window_minutes * 60
+    target_chat = chat_name or getattr(command, "chat_name", "")
     try:
         messages = perception.recent_group_messages(command.chatroom_id, command.create_time - window_seconds)
         images = select_images(messages, command, request.nickname, window_minutes=window_minutes)
         paths, dimensions, total_sizes = {}, {}, {}
         pending = list(enumerate(images, start=1))
-        for attempt in range(3):
+        missing_media: list[int] = []
+        low_res: list[tuple[int, int, int]] = []
+        for attempt in range(len(_IMAGE_RETRY_WAITS) + 1):
             if attempt:
-                _LOGGER.info("[GuildExcel] 等待 10 秒后重拉 %d 张低清图，第 %d/2 轮", len(pending), attempt)
-                time.sleep(10)
+                if callable(focus_chat) and target_chat:
+                    try:
+                        focus_chat(target_chat)
+                    except Exception:
+                        _LOGGER.warning("[GuildExcel] 切换微信窗口拉取原图失败", exc_info=True)
+                wait_seconds = _IMAGE_RETRY_WAITS[attempt - 1]
+                _LOGGER.info(
+                    "[GuildExcel] 等待 %d 秒后重拉 %d 张低清/未就绪图，第 %d/%d 轮",
+                    wait_seconds, len(pending), attempt, len(_IMAGE_RETRY_WAITS),
+                )
+                time.sleep(wait_seconds)
                 refreshed = perception.recent_group_messages(
                     command.chatroom_id, command.create_time - window_seconds,
                 )
@@ -452,10 +469,12 @@ def _prepare_workbook(request, command, perception, directory, *, skill=_SKILL):
                     for index, msg in pending
                 ]
             low_res = []
+            missing_media = []
             total_bytes = sum(total_sizes.values())
             for index, msg in pending:
                 if not msg.media_url:
-                    raise GuildExcelError(f"有图片尚未能从 TraceMemo 读取，请在微信打开原图后重试。{_IMAGE_SEND_HINT}")
+                    missing_media.append(index)
+                    continue
                 data = perception.client.read_bytes(msg.media_url, max_bytes=_MAX_IMAGE_BYTES)
                 total_bytes += len(data)
                 if total_bytes > _MAX_BATCH_BYTES:
@@ -481,10 +500,12 @@ def _prepare_workbook(request, command, perception, directory, *, skill=_SKILL):
                 path.write_bytes(data)
                 paths[index] = path
                 total_sizes[index] = len(data)
-            if not low_res:
+            if not low_res and not missing_media:
                 break
-            pending_indices = {index for index, _, _ in low_res}
+            pending_indices = {index for index, _, _ in low_res} | set(missing_media)
             pending = [(index, msg) for index, msg in pending if index in pending_indices]
+        if missing_media:
+            raise GuildExcelError(f"有图片尚未能从 TraceMemo 读取，请在微信打开原图后重试。{_IMAGE_SEND_HINT}")
         paths = [paths[index] for index in sorted(paths)]
         dimensions = list(dimensions.values())
     except TraceMemoError as exc:
@@ -998,6 +1019,7 @@ class GuildExcelFlow:
         merger=merge_group_workbooks,
         outbox=_OUTBOX,
         group_config=None,
+        focus_chat=None,
     ):
         self.perception = perception
         self.send_text = send_text
@@ -1007,6 +1029,7 @@ class GuildExcelFlow:
         self.outbox = Path(outbox)
         self.workbooks = self.outbox.parent / "workbooks"
         self.group_config = group_config
+        self.focus_chat = focus_chat
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="guild-excel")
         self.jobs: list[tuple[str, Future[Path]]] = []
         self._job_meta: dict[Future[Path], tuple[str, int, str, str, str, list[tuple[str, str]] | None]] = {}
@@ -1070,7 +1093,7 @@ class GuildExcelFlow:
                     reply = "公会统计队列已满，请稍后再发指令。"
                 else:
                     waiting = bool(self.jobs)
-                    future = self.executor.submit(self._append_workbook, request, message)
+                    future = self.executor.submit(self._append_workbook, request, message, chat_name)
                     min_sheets, target_chat, target_message = self._delivery_policy(chat_name)
                     self._job_meta[future] = ("append", min_sheets, target_chat, target_message, request.sheet, None)
                     self.jobs.append((chat_name, future))
@@ -1103,14 +1126,18 @@ class GuildExcelFlow:
         self.send_text(chat_name, reply)
         return reply
 
-    def _append_workbook(self, request, command):
+    def _append_workbook(self, request, command, chat_name: str = ""):
         # 群 ID 用作隔离范围，避免同名群互相读取统计数据。
         group_key = hashlib.sha256(command.chatroom_id.encode("utf-8")).hexdigest()
         workbook = self.workbooks / group_key / request.filename
         with TemporaryDirectory(prefix="guild-excel-") as directory:
             directory = Path(directory)
             args = (request, command, self.perception, directory)
-            export = _prepare_workbook(*args) if self.worker is None else partial(self.worker, *args)
+            export = (
+                _prepare_workbook(*args, focus_chat=self.focus_chat, chat_name=chat_name)
+                if self.worker is None
+                else partial(self.worker, *args)
+            )
             with _workbook_lock(workbook):
                 if workbook.is_file():
                     staged_input = directory / request.filename

@@ -556,7 +556,7 @@ def test_pending_sqlite_count_ignores_stale_rows_from_deleted_files(tmp_path):
     assert svc._pending_sqlite_count() == 2
 
 
-def test_fetch_treasure_image_retries_once_after_5s_and_rejects_persistent_thumbnail(tmp_path, monkeypatch):
+def test_fetch_treasure_image_focuses_chat_and_retries_before_rejecting_thumbnail(tmp_path, monkeypatch):
     from io import BytesIO
     import pytest
     from src.bot.wechat_bot import WeChatBot
@@ -571,6 +571,7 @@ def test_fetch_treasure_image_retries_once_after_5s_and_rejects_persistent_thumb
     hd_bytes = png_bytes((900, 1400))
 
     sleeps = []
+    focused_chats = []
     monkeypatch.setattr("src.bot.wechat_bot.time.sleep", sleeps.append)
 
     class FakeClient:
@@ -590,8 +591,28 @@ def test_fetch_treasure_image_retries_once_after_5s_and_rejects_persistent_thumb
         def recent_group_messages(self, chatroom_id, start_time):
             return [self.refreshed_msg]
 
-    # Case 1: First fetch returns thumbnail, retry after 5s refreshes media_url and gets HD image.
-    bot = WeChatBot.__new__(WeChatBot)
+    def make_bot(perception):
+        bot = WeChatBot.__new__(WeChatBot)
+        bot.perception = perception
+        bot._focus_chat_for_media = lambda chat_name: (focused_chats.append(chat_name), True)[1]
+        return bot
+
+    # Case 0: First fetch already returns HD image -> never focuses chat or sleeps.
+    msg0 = message(9, kind="image")
+    msg0.media_url = "/media/hd0"
+    msg0.server_id = "srv09"
+    client0 = FakeClient({"/media/hd0": hd_bytes})
+    bot0 = make_bot(FakePerception(client0, msg0))
+    fetched0 = bot0._fetch_treasure_image(msg0)
+    try:
+        assert fetched0 is not None and fetched0.is_file()
+        assert focused_chats == []
+        assert sleeps == []
+    finally:
+        if fetched0 is not None:
+            fetched0.unlink(missing_ok=True)
+
+    # Case 1: First fetch returns thumbnail, focuses chat once and gets HD image on first retry.
     msg1 = message(10, kind="image")
     msg1.media_url = "/media/thumb"
     msg1.server_id = "srv10"
@@ -599,19 +620,21 @@ def test_fetch_treasure_image_retries_once_after_5s_and_rejects_persistent_thumb
     refreshed_hd.media_url = "/media/hd"
     refreshed_hd.server_id = "srv10"
     client1 = FakeClient({"/media/thumb": thumb_bytes, "/media/hd": hd_bytes})
-    bot.perception = FakePerception(client1, refreshed_hd)
+    bot = make_bot(FakePerception(client1, refreshed_hd))
 
     fetched = bot._fetch_treasure_image(msg1)
     try:
         assert fetched is not None and fetched.is_file()
-        assert sleeps == [5.0]
+        assert focused_chats == [msg1.chat_name]
+        assert sleeps == [2.0]
         assert client1.calls == ["/media/thumb", "/media/hd"]
     finally:
         if fetched is not None:
             fetched.unlink(missing_ok=True)
 
-    # Case 2: Retry still returns thumbnail -> raises LowResolutionImageError and stops.
+    # Case 2: All retries still return thumbnail -> focuses once, raises LowResolutionImageError.
     sleeps.clear()
+    focused_chats.clear()
     refreshed_still_thumb = message(11, kind="image")
     refreshed_still_thumb.media_url = "/media/thumb2"
     refreshed_still_thumb.server_id = "srv11"
@@ -619,17 +642,19 @@ def test_fetch_treasure_image_retries_once_after_5s_and_rejects_persistent_thumb
     msg2.media_url = "/media/thumb1"
     msg2.server_id = "srv11"
     client2 = FakeClient({"/media/thumb1": thumb_bytes, "/media/thumb2": thumb_bytes})
-    bot.perception = FakePerception(client2, refreshed_still_thumb)
+    bot2 = make_bot(FakePerception(client2, refreshed_still_thumb))
 
     with pytest.raises(LowResolutionImageError):
-        bot._fetch_treasure_image(msg2)
-    assert sleeps == [5.0]
-    assert client2.calls == ["/media/thumb1", "/media/thumb2"]
+        bot2._fetch_treasure_image(msg2)
+    assert focused_chats == [msg2.chat_name] * len(WeChatBot._TREASURE_RETRY_WAITS)
+    assert sleeps == list(WeChatBot._TREASURE_RETRY_WAITS)
+    assert client2.calls == ["/media/thumb1"] + ["/media/thumb2"] * len(WeChatBot._TREASURE_RETRY_WAITS)
 
-    # Case 3: First read raises TraceMemoError (file not downloaded yet), retry after 5s succeeds.
+    # Case 3: First read raises TraceMemoError (file not downloaded yet), focuses chat and succeeds.
     from src.perception.tracememo_pipeline import TraceMemoError
 
     sleeps.clear()
+    focused_chats.clear()
     msg3 = message(12, kind="image")
     msg3.media_url = "/media/missing"
     msg3.server_id = "srv12"
@@ -648,15 +673,68 @@ def test_fetch_treasure_image_retries_once_after_5s_and_rejects_persistent_thumb
             return hd_bytes
 
     client3 = FlakyClient()
-    bot.perception = FakePerception(client3, refreshed_ok)
-    fetched3 = bot._fetch_treasure_image(msg3)
+    bot3 = make_bot(FakePerception(client3, refreshed_ok))
+    fetched3 = bot3._fetch_treasure_image(msg3)
     try:
         assert fetched3 is not None and fetched3.is_file()
-        assert sleeps == [5.0]
+        assert focused_chats == [msg3.chat_name]
+        assert sleeps == [2.0]
         assert client3.calls == ["/media/missing", "/media/hd12"]
     finally:
         if fetched3 is not None:
             fetched3.unlink(missing_ok=True)
+
+
+def test_focus_chat_for_media_only_opens_in_tracememo_when_not_current(monkeypatch):
+    from threading import RLock
+    from types import SimpleNamespace
+    from src.bot.wechat_bot import WeChatBot
+
+    events = []
+
+    class FakeOpener:
+        current = False
+
+        def __init__(self, perception):
+            self.perception = perception
+
+        def is_current(self, chat_name):
+            events.append(("is_current", chat_name))
+            return self.current
+
+        def open(self, chat_name):
+            events.append(("open", chat_name))
+            return True
+
+    monkeypatch.setattr("src.bot.wechat_bot.ChatOpener", FakeOpener)
+
+    bot = WeChatBot.__new__(WeChatBot)
+    bot._window_lock = RLock()
+
+    # Non-tracememo mode: no-op
+    bot.perception = SimpleNamespace(source_name="vision")
+    assert bot._focus_chat_for_media("测试群") is False
+    assert events == []
+
+    # TraceMemo mode, not current -> opens target chat
+    bot.perception = SimpleNamespace(source_name="tracememo")
+    assert bot._focus_chat_for_media("测试群") is True
+    assert events == [("is_current", "测试群"), ("open", "测试群")]
+
+    # Silent mode non-whitelist -> blocked
+    events.clear()
+    FakeOpener.current = False
+    bot.sender = SimpleNamespace(silent_mode=True, in_silent_whitelist=lambda name: name == "白名单群")
+    assert bot._focus_chat_for_media("测试群") is False
+    assert events == []
+    assert bot._focus_chat_for_media("白名单群") is True
+    assert events == [("is_current", "白名单群"), ("open", "白名单群")]
+
+    # Already current -> skips open
+    events.clear()
+    FakeOpener.current = True
+    assert bot._focus_chat_for_media("白名单群") is True
+    assert events == [("is_current", "白名单群")]
 
 
 def test_treasure_flow_handles_low_resolution_thumbnail_without_consuming_predict_quota(tmp_path):

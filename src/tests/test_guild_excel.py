@@ -311,17 +311,22 @@ def test_workbook_retries_only_low_resolution_images(tmp_path, monkeypatch, reco
 
     work_dir = tmp_path / "work"
     work_dir.mkdir()
+    focused = []
     if recover_round is None:
         with pytest.raises(GuildExcelError, match=r"2/3 张图片分辨率过低.*210×467.*机器人微信端点击加载原图"):
-            guild_excel._prepare_workbook(request, command, perception, work_dir, skill=fake_skill)
+            guild_excel._prepare_workbook(
+                request, command, perception, work_dir, skill=fake_skill, focus_chat=focused.append
+            )
         run_codex.assert_not_called()
     else:
-        guild_excel._prepare_workbook(request, command, perception, work_dir, skill=fake_skill)
+        guild_excel._prepare_workbook(
+            request, command, perception, work_dir, skill=fake_skill, focus_chat=focused.append
+        )
         run_codex.assert_called_once()
         assert [p.name for p in run_codex.call_args.args[1]] == ["image-01.png", "image-02.png", "image-03.png"]
-    attempts = recover_round if recover_round is not None else 2
-    assert sleep.call_count == attempts
-    assert all(c.args == (10,) for c in sleep.call_args_list)
+    attempts = recover_round if recover_round is not None else len(guild_excel._IMAGE_RETRY_WAITS)
+    assert focused == [command.chat_name] * attempts
+    assert [c.args[0] for c in sleep.call_args_list] == list(guild_excel._IMAGE_RETRY_WAITS[:attempts])
     downloads = [c.args[0] for c in perception.client.read_bytes.call_args_list]
     assert downloads.count("/media/hd") == 1
     assert len(downloads) == 3 + 2 * attempts

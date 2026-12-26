@@ -8,6 +8,7 @@ import re
 import time
 import unicodedata
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -245,7 +246,34 @@ class WeChatBot:
 
     _TREASURE_MIN_SHORT_EDGE = 400
     _TREASURE_MIN_LONG_EDGE = 500
-    _TREASURE_RETRY_WAIT_SECONDS = 5.0
+    _TREASURE_RETRY_WAITS = (2.0, 3.0, 5.0)
+
+    def _focus_chat_for_media(self, chat_name: str) -> bool:
+        """TraceMemo 模式下切微信窗口到目标群，触发微信客户端下载原图。"""
+        if getattr(self.perception, "source_name", None) != "tracememo" or not chat_name:
+            return False
+        sender = getattr(self, "sender", None)
+        if sender is not None and sender.silent_mode and not sender.in_silent_whitelist(chat_name):
+            return False
+        lock = getattr(self, "_window_lock", None)
+        ctx = lock if lock is not None else nullcontext()
+        try:
+            with ctx:
+                opener = ChatOpener(self.perception)
+                if opener.is_current(chat_name):
+                    return True
+                opened = opener.open(chat_name)
+                if hasattr(self, "logger"):
+                    self.logger.info(
+                        "[Media] 切换微信窗口到「%s」以触发原图下载: %s",
+                        chat_name,
+                        "成功" if opened else "失败",
+                    )
+                return opened
+        except Exception as exc:
+            if hasattr(self, "logger"):
+                self.logger.warning("[Media] 切换微信窗口到「%s」失败: %s", chat_name, exc)
+            return False
 
     @classmethod
     def _is_treasure_thumbnail(cls, data: bytes) -> tuple[bool, tuple[int, int] | None]:
@@ -280,25 +308,34 @@ class WeChatBot:
         from src.treasure_map.models import LowResolutionImageError
 
         client = getattr(self.perception, "client", None)
-        if not message.media_url or client is None or not hasattr(client, "read_bytes"):
+        if client is None or not hasattr(client, "read_bytes"):
+            return None
+        if not message.media_url and not message.chatroom_id:
             return None
 
         current = message
         data = None
         last_size: tuple[int, int] | None = None
         last_reason = ""
-        for attempt in range(2):
+        waits = self._TREASURE_RETRY_WAITS
+        for attempt in range(len(waits) + 1):
             if attempt > 0:
+                self._focus_chat_for_media(current.chat_name or message.chat_name)
+                wait_seconds = waits[attempt - 1]
                 if hasattr(self, "logger"):
                     self.logger.info(
-                        "[Treasure] %s，等待 %.0f 秒后重试拉取原图",
+                        "[Treasure] %s，等待 %.0f 秒后重试拉取原图（第 %d/%d 次）",
                         last_reason,
-                        self._TREASURE_RETRY_WAIT_SECONDS,
+                        wait_seconds,
+                        attempt,
+                        len(waits),
                     )
-                time.sleep(self._TREASURE_RETRY_WAIT_SECONDS)
+                time.sleep(wait_seconds)
                 current = self._refresh_treasure_message(message)
-                if not current.media_url:
-                    return None
+            if not current.media_url:
+                data = None
+                last_reason = "图片尚未写入 TraceMemo"
+                continue
             try:
                 data = client.read_bytes(current.media_url)
             except TraceMemoError as exc:
@@ -666,7 +703,11 @@ class WeChatBot:
             if getattr(self.perception, "source_name", None) == "tracememo":
                 from src.bot.guild_excel import GuildExcelFlow
                 self.guild_excel_flow = GuildExcelFlow(
-                    self.perception, self._send_text, self._send_file_to_chat, group_config=self.group_config
+                    self.perception,
+                    self._send_text,
+                    self._send_file_to_chat,
+                    group_config=self.group_config,
+                    focus_chat=self._focus_chat_for_media,
                 )
             else:
                 self.logger.warning("公会 Excel 指令需要使用 TraceMemo 模式")
