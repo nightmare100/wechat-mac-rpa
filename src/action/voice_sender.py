@@ -7,7 +7,7 @@
     DASHSCOPE_API_KEY / DASHSCOPE_BASE_URL   百炼鉴权与业务空间地址
     TTS_MODEL / TTS_VOICE_ID                 百炼复刻声音绑定的模型与 voice_id
     FISH_API_KEY / FISH_API_BASE             Fish Audio 鉴权与 API 地址（默认 https://api.fish.audio）
-    FISH_TTS_MODEL / FISH_VOICE_ID           Fish Audio 模型（默认 drama-3）与音色 ID（可选，多角色用逗号分隔）
+    FISH_TTS_MODEL / FISH_VOICE_ID           Fish Audio 模型（默认 drama-3，也支持 s3-pro / s3-pro-free）与音色 ID（可选，多角色用逗号分隔）
     VOICE_INPUT_DEVICE                       虚拟声卡名，默认 "BlackHole 2ch"
 """
 
@@ -63,6 +63,19 @@ _PROVIDER_ALIASES = {
 }
 DEFAULT_FISH_BASE_URL = "https://api.fish.audio"
 DEFAULT_FISH_MODEL = "drama-3"
+FISH_MODELS = ("drama-3", "s3-pro", "s3-pro-free", "s2.1-pro", "s2.1-pro-free", "s2-pro", "s1")
+FISH_COMPARE_MODELS = ("drama-3", "s3-pro")
+_FISH_MODEL_ALIASES = {
+    "drama3": "drama-3",
+    "s3": "s3-pro",
+    "s3pro": "s3-pro",
+    "s3-free": "s3-pro-free",
+    "s3pro-free": "s3-pro-free",
+    "s2.1": "s2.1-pro",
+    "s2.1pro": "s2.1-pro",
+    "s2": "s2-pro",
+    "s2pro": "s2-pro",
+}
 FISH_RANGES = {
     "rate": (0.5, 2.0),
     "volume": (-20.0, 20.0),
@@ -77,6 +90,15 @@ def normalize_provider(raw: Optional[str]) -> str:
     name = _PROVIDER_ALIASES.get(name, name)
     if name not in TTS_PROVIDERS:
         raise ValueError(f"未知 TTS 引擎「{raw}」，可选：{'、'.join(TTS_PROVIDERS)}")
+    return name
+
+
+def normalize_fish_model(raw: Optional[str]) -> str:
+    """规范化 Fish Audio 模型名并校验，避免拼错后被服务端静默回退到 s3-pro。"""
+    name = (raw or DEFAULT_FISH_MODEL).strip().lower()
+    name = _FISH_MODEL_ALIASES.get(name, name)
+    if name not in FISH_MODELS:
+        raise ValueError(f"未知 Fish Audio 模型「{raw}」，可选：{'、'.join(FISH_MODELS)}")
     return name
 
 
@@ -227,8 +249,7 @@ class VoiceSender:
         self.fish_voice_id: Union[str, list[str], None] = os.environ.get("FISH_VOICE_ID", "")
 
         if self.provider == "fish":
-            if model is not None:
-                self.fish_model = model
+            self.fish_model = normalize_fish_model(model if model is not None else self.fish_model)
             if voice_id is not None:
                 self.fish_voice_id = voice_id
         else:

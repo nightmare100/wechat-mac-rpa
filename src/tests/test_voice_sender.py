@@ -10,6 +10,7 @@ from src.action.voice_sender import (
     build_fish_tts_payload,
     build_tts_input,
     find_audiotoolbox_index,
+    normalize_fish_model,
     normalize_provider,
     parse_fish_reference_id,
     wav_seconds,
@@ -262,6 +263,36 @@ def test_voice_sender_fish_missing_key_raises(monkeypatch):
         sender.synthesize("你好")
 
 
+def test_normalize_fish_model_and_aliases():
+    assert normalize_fish_model(None) == "drama-3"
+    assert normalize_fish_model("") == "drama-3"
+    assert normalize_fish_model("drama3") == "drama-3"
+    assert normalize_fish_model("s3") == "s3-pro"
+    assert normalize_fish_model("S3Pro") == "s3-pro"
+    assert normalize_fish_model("s3-free") == "s3-pro-free"
+    with pytest.raises(ValueError, match="未知 Fish Audio 模型"):
+        normalize_fish_model("drama-99")
+
+
+def test_voice_sender_fish_supports_s3_pro_header(monkeypatch):
+    monkeypatch.setenv("FISH_API_KEY", "fk-test")
+    wav_bytes = _wav(1.0)
+    captured = {}
+
+    class FakeHttp:
+        def post(self, url, json, headers):
+            captured["headers"] = headers
+            return SimpleNamespace(status_code=200, content=wav_bytes, text="")
+
+    sender = VoiceSender(
+        run=FakeRun(), key=lambda _: None, sleep=lambda _: None,
+        http=FakeHttp(), provider="fish", model="s3",
+    )
+    assert sender.fish_model == "s3-pro"
+    assert sender.synthesize("你好") == wav_bytes
+    assert captured["headers"]["model"] == "s3-pro"
+
+
 def test_send_voice_cli_fish_dry_run_with_file_and_out(tmp_path, monkeypatch):
     import importlib.util
     from pathlib import Path
@@ -303,3 +334,123 @@ def test_send_voice_cli_fish_dry_run_with_file_and_out(tmp_path, monkeypatch):
     assert out_wav.read_bytes() == wav_bytes
     assert calls["init"] == ("fish", "drama-3", "v1,v2")
     assert calls["synth"] == ("[bright] 你好呀", "平静", {"temperature": 1.0, "top_p": 0.9})
+
+
+def test_send_voice_cli_fish_compare_saves_both_models(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "send_voice.py"
+    spec = importlib.util.spec_from_file_location("send_voice_cli_cmp", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out_dir = tmp_path / "ab"
+    out_file = tmp_path / "sample.wav"
+    seen_models = []
+
+    class DummySender:
+        def __init__(self, provider=None, model=None, voice_id=None):
+            self.fish_model = model or "drama-3"
+            self.model = model or ""
+            seen_models.append(self.fish_model)
+
+        def synthesize(self, text, mood, **tune):
+            return _wav(1.0 if self.fish_model == "drama-3" else 1.5)
+
+    monkeypatch.setattr(mod, "VoiceSender", DummySender)
+
+    rc1 = mod.main(["你好呀", "--provider", "fish", "--compare", "--dry-run", "--no-play", "-o", str(out_dir)])
+    assert rc1 == 0
+    assert seen_models == ["drama-3", "s3-pro"]
+    assert (out_dir / "drama-3.wav").exists()
+    assert (out_dir / "s3-pro.wav").exists()
+
+    seen_models.clear()
+    rc2 = mod.main(["你好呀", "--provider", "fish", "--model", "drama3,s3", "--dry-run", "--no-play", "-o", str(out_file)])
+    assert rc2 == 0
+    assert seen_models == ["drama-3", "s3-pro"]
+    assert (tmp_path / "sample_drama-3.wav").exists()
+    assert (tmp_path / "sample_s3-pro.wav").exists()
+
+
+def test_send_voice_cli_compare_requires_dry_run_and_fish():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "send_voice.py"
+    spec = importlib.util.spec_from_file_location("send_voice_cli_err", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    with pytest.raises(SystemExit):
+        mod.main(["你好", "--provider", "fish", "--compare"])
+    with pytest.raises(SystemExit):
+        mod.main(["你好", "--provider", "dashscope", "--compare", "--dry-run"])
+
+
+def test_send_voice_cli_dry_run_prints_audio_path_without_out(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "send_voice.py"
+    spec = importlib.util.spec_from_file_location("send_voice_cli_path", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    target_wav = tmp_path / "kept.wav"
+
+    class DummySender:
+        def __init__(self, provider=None, model=None, voice_id=None):
+            self.fish_model = model or "s3-pro"
+            self.model = model or ""
+
+        def synthesize(self, text, mood, **tune):
+            return _wav(1.2)
+
+    monkeypatch.setattr(mod, "VoiceSender", DummySender)
+    monkeypatch.setattr(mod, "_default_dry_run_path", lambda provider, model_name: target_wav)
+    rc = mod.main(["你好", "--provider", "fish", "--model", "s3-pro", "--dry-run", "--no-play"])
+    assert rc == 0
+    assert target_wav.exists()
+    out = capsys.readouterr().out
+    assert str(target_wav) in out
+
+
+def test_send_voice_cli_audio_dry_run_and_send(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+    from src.models.base import ActionResult
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "send_voice.py"
+    spec = importlib.util.spec_from_file_location("send_voice_cli_audio", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    wav_file = tmp_path / "ready.wav"
+    wav_bytes = _wav(1.5)
+    wav_file.write_bytes(wav_bytes)
+
+    played = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda cmd, **kw: played.append(cmd))
+    rc_play = mod.main(["--audio", str(wav_file), "--dry-run"])
+    assert rc_play == 0
+    assert played == [["afplay", str(wav_file.resolve())]]
+    assert str(wav_file.resolve()) in capsys.readouterr().out
+
+    sent_payloads = []
+
+    class DummySender:
+        def send_wav(self, data):
+            sent_payloads.append(data)
+            return ActionResult(success=True)
+
+    monkeypatch.setattr(mod, "VoiceSender", DummySender)
+    rc_send = mod.main(["--audio", str(wav_file)])
+    assert rc_send == 0
+    assert sent_payloads == [wav_bytes]
+
+    with pytest.raises(SystemExit):
+        mod.main(["你好", "--audio", str(wav_file)])
+    with pytest.raises(SystemExit):
+        mod.main(["--audio", str(wav_file), "--rate", "1.2"])
