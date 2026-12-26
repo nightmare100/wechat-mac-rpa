@@ -128,3 +128,49 @@ def test_say_voice_local_audio_dry_run_and_direct_send(tmp_path):
         mod.main(["你好", "--audio", str(wav_file)], run=fake_run, state_dir=tmp_path)
     with pytest.raises(SystemExit):
         mod.main(["--audio", str(wav_file), "--hint", "温柔"], run=fake_run, state_dir=tmp_path)
+
+
+def test_say_voice_history_list_send_replay_and_pick(tmp_path, capsys):
+    mod = _load_say_voice()
+    calls = []
+
+    def fake_run(cmd):
+        calls.append(cmd)
+        if "-o" in cmd:
+            out_path = Path(cmd[cmd.index("-o") + 1])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"RIFFwav")
+        return SimpleNamespace(returncode=0)
+
+    def fake_rewrite(text, hint=None, llm_model=None):
+        return {"script": f"[温柔] {text}", "rate": 1.10, "reason": "自然", "llm_model": "deepseek-flash"}
+
+    assert mod.main(["第一句测试", "--no-play"], run=fake_run, rewrite_fn=fake_rewrite, state_dir=tmp_path) == 0
+    assert mod.main(["第二句测试", "--no-play"], run=fake_run, rewrite_fn=fake_rewrite, state_dir=tmp_path) == 0
+
+    history = mod.load_history(tmp_path)
+    assert len(history) == 2
+    assert history[0]["plain_text"] == "第二句测试"
+    assert history[1]["plain_text"] == "第一句测试"
+
+    # --history
+    assert mod.main(["--history"], run=fake_run, state_dir=tmp_path) == 0
+    out = capsys.readouterr().out
+    assert "第二句测试" in out and "第一句测试" in out
+
+    # --replay 2（重听第一句）
+    assert mod.main(["--replay", "2", "--no-play"], run=fake_run, state_dir=tmp_path) == 0
+    assert calls[-1][2:] == ["--audio", history[1]["audio_path"], "--dry-run", "--no-play"]
+
+    # --send 2（发送第一句）
+    assert mod.main(["--send", "2"], run=fake_run, state_dir=tmp_path) == 0
+    assert calls[-1][2:] == ["--audio", history[1]["audio_path"]]
+
+    # --pick：先 p 2 试听，再输入 1 发送最新那条
+    answers = iter(["p 2", "1"])
+    assert mod.main(["--pick", "--no-play"], run=fake_run, state_dir=tmp_path, input_fn=lambda _: next(answers)) == 0
+    assert calls[-2][2:] == ["--audio", history[1]["audio_path"], "--dry-run", "--no-play"]
+    assert calls[-1][2:] == ["--audio", history[0]["audio_path"]]
+
+    # 超出编号范围返回非 0
+    assert mod.main(["--send", "99"], run=fake_run, state_dir=tmp_path) == 1
