@@ -544,7 +544,7 @@ def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(t
     assert "SECRET_TOK" not in sent[-2]
     assert "业务菜单" in sent[-1]
     assert "工会魔物信息获取" in sent[-1]
-    assert "刷图(指定关卡)" in sent[-1]
+    assert "刷图(指定关卡) -高危封号" in sent[-1]
     assert "结束会话" in sent[-1]
     assert flow._sessions
 
@@ -671,7 +671,7 @@ def test_business_menu_vip_placeholder_returns_to_menu_then_can_exit(tmp_path):
         make_msg(1, "游戏服务"), make_msg(2, "13800138000"),
     ])
     menu = sent[-1]
-    assert menu.index("2. 刷图") < menu.index("3. 清理每日任务(VIP)-未开发") < menu.index("4. 结束会话")
+    assert menu.index("2. 刷图(指定关卡) -高危封号") < menu.index("3. 清理每日任务-小号稳定性测试") < menu.index("4. 结束会话")
     login_calls = cli.calls.copy()
     assert flow.handle("测试群", [make_msg(3, "3")])
     assert "暂未开放" in sent[-2]
