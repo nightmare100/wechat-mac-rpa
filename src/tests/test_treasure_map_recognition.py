@@ -48,6 +48,20 @@ def test_detects_crown_coordinates_across_viewport_heights(screenshots):
         assert not observation.cover_candidates
 
 
+def test_detects_standard_16_9_viewport_screenshot(screenshots):
+    _, templates = screenshots
+    recognizer = BoardRecognizer(templates)
+    with Image.open(templates / "prize.png") as crown:
+        # 540x962 corresponds to 16:9 (e.g. 812x1446 / 1080x1920) where row 0 sits around y=230
+        image = Image.new("RGB", (540, 962), "#261611")
+        for row, col in _CROWNS:
+            image.paste(crown, (25 + 49 * col, 230 - 24 + 49 * row), crown)
+    observation = recognizer.recognize(np.asarray(image))
+    assert [(crown.row, crown.col) for crown in observation.crowns] == _CROWNS
+    assert abs(observation.board.x - 24) <= 2
+    assert abs(observation.board.width - 490) <= 2
+
+
 def test_refuses_a_board_without_enough_landmarks(screenshots):
     _, templates = screenshots
     with pytest.raises(TreasureMapError, match="皇冠位置不足"):

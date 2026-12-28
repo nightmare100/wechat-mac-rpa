@@ -70,7 +70,7 @@ class BoardRecognizer:
     def recognize(self, image: np.ndarray) -> BoardObservation:
         height, width = image.shape[:2]
         normalized_height = round(height * _NORMALIZED_WIDTH / width)
-        if not 1000 <= normalized_height <= 1350:
+        if not 900 <= normalized_height <= 1350:
             raise TreasureMapError("截图比例不在已校验的棋盘范围内")
         normalized = cv2.resize(image, (_NORMALIZED_WIDTH, normalized_height), interpolation=cv2.INTER_AREA)
         locations = self._template_locations(normalized, self._templates, _MAX_TEMPLATE_ERROR)
@@ -108,7 +108,7 @@ class BoardRecognizer:
         return BoardObservation(board, visible, cover_candidates)
 
     def _template_locations(self, image: np.ndarray, templates, threshold: float) -> list[_CrownLocation]:
-        top, bottom = round(image.shape[0] * 0.24), round(image.shape[0] * 0.86)
+        top, bottom = round(image.shape[0] * 0.18), round(image.shape[0] * 0.88)
         search = image[top:bottom]
         candidates = []
         neighborhood = np.ones((7, 7), dtype=np.uint8)
@@ -131,7 +131,7 @@ def _lattice(locations: list[_CrownLocation], normalized_height: int) -> tuple[f
     # Screenshot families in the supplied library keep square cells at almost
     # the same scale. The vertical anchor shifts with the viewport height.
     first_x = (_NORMALIZED_WIDTH - (COLS - 1) * _EXPECTED_PITCH) / 2
-    first_y = 0.40 * normalized_height - 122
+    first_y = 0.50 * normalized_height - 238
     points = np.array([(candidate.x, candidate.y) for candidate in locations], dtype=float).reshape(-1, 2)
     first = np.array([first_x, first_y])
     dimensions = np.array([COLS, ROWS])
