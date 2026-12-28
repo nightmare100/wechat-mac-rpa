@@ -136,6 +136,12 @@ class FakeCli:
     def guild_report(self, account: str) -> EnforceCliResult:
         return self.run(["guild-report", "--account", account, "--http"])
 
+    def daily_mission(self, account: str) -> EnforceCliResult:
+        return self.run(["daily-mission", "--account", account, "--http"])
+
+    def ichiban_info(self, account: str) -> EnforceCliResult:
+        return self.run(["ichiban-info", "--account", account, "--http"])
+
     def battle_chapters(self) -> EnforceCliResult:
         return self.run(["battle-chapters"])
 
@@ -548,12 +554,13 @@ def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(t
     assert "结束会话" in sent[-1]
     assert flow._sessions
 
-    # 选择 1：调用 guild-report 写入 12-02.xlsx 并回发
+    # 选择 1：调用 guild-report 写入 12-02.xlsx 并回发，完成后回到业务菜单
     assert flow.handle("测试群", [make_msg(3, "1")]) is True
     assert cli.calls[-1] == ["guild-report", "--account", "13800138000", "--http"]
-    assert "12-02.xlsx" in sent[-1]
-    assert "星火骑士团" in sent[-1]
-    assert not flow._sessions
+    assert "12-02.xlsx" in sent[-2]
+    assert "星火骑士团" in sent[-2]
+    assert "业务菜单" in sent[-1]
+    assert flow._sessions
 
     assert len(sent_files) == 1
     chat_target, excel_path = sent_files[0]
@@ -647,11 +654,12 @@ def test_guild_report_merges_multiple_guilds_into_same_day_workbook_with_min_she
         assert flow.handle("管理群", [make_msg(base_id, "游戏服务")]) is True
         assert flow.handle("管理群", [make_msg(base_id + 1, phone)]) is True
         assert flow.handle("管理群", [make_msg(base_id + 2, "1")]) is True
+        assert flow.handle("管理群", [make_msg(base_id + 3, "5")]) is True
 
     # 第一轮未达 min_sheets=2 不外发，第二轮凑齐后发往「公会大群」
     assert any("当前进度 1/2" in msg for msg in sent)
     assert "今日战报来啦" in sent
-    assert "公会大群" in sent[-1]
+    assert any("公会大群" in msg for msg in sent)
     assert len(sent_files) == 1
     target_chat, excel_path = sent_files[0]
     assert target_chat == "公会大群"
@@ -662,26 +670,210 @@ def test_guild_report_merges_multiple_guilds_into_same_day_workbook_with_min_she
         book.close()
 
 
-def test_business_menu_vip_placeholder_returns_to_menu_then_can_exit(tmp_path):
+def test_business_menu_daily_mission_reports_steps_and_tickets(tmp_path):
     cli = FakeCli([
         EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(0, {
+            "ok": True,
+            "nickName": "测试小号",
+            "quickHuntTicketBefore": 2,
+            "quickHuntTicketAfter": 2,
+            "executedCount": 3,
+            "skippedCount": 1,
+            "succeededCount": 3,
+            "failedCount": 0,
+            "steps": [
+                {
+                    "RequestMsgId": 10443,
+                    "Operation": "HangUpReceive",
+                    "Code": 0,
+                    "Skipped": False,
+                    "SkipReason": None,
+                    "Detail": "rewards=3, begin_ts=1796173000",
+                },
+                {
+                    "RequestMsgId": 10445,
+                    "Operation": "HangUpQuick",
+                    "Code": 0,
+                    "Skipped": True,
+                    "SkipReason": "quick_hunt_ticket_not_enough",
+                    "Detail": "item_id=137, count=0, required=1",
+                },
+                {
+                    "RequestMsgId": 30105,
+                    "Operation": "GuildSearch(joinable)",
+                    "Code": 0,
+                    "Skipped": False,
+                    "SkipReason": None,
+                    "Detail": "is_only_joinable=true, count=5",
+                },
+                {
+                    "RequestMsgId": 30105,
+                    "Operation": "GuildSearch(all)",
+                    "Code": 0,
+                    "Skipped": False,
+                    "SkipReason": None,
+                    "Detail": "is_only_joinable=false, count=20",
+                },
+            ],
+        }, "", ""),
     ])
     flow, sent, sent_files = _make_example_flow(cli, tmp_path)
     assert flow.handle("测试群", [
         make_msg(1, "游戏服务"), make_msg(2, "13800138000"),
     ])
     menu = sent[-1]
-    assert menu.index("2. 刷图(指定关卡) -高危封号") < menu.index("3. 清理每日任务-小号稳定性测试") < menu.index("4. 结束会话")
-    login_calls = cli.calls.copy()
+    assert (
+        menu.index("2. 刷图(指定关卡) -高危封号")
+        < menu.index("3. 清理每日任务-小号稳定性测试")
+        < menu.index("4. 获取夺宝数据")
+        < menu.index("5. 结束会话")
+    )
     assert flow.handle("测试群", [make_msg(3, "3")])
-    assert "暂未开放" in sent[-2]
+    assert ["daily-mission", "--account", "13800138000", "--http"] in cli.calls
+    reply = sent[-2]
+    assert "角色「测试小号」 每日任务执行完成（成功 3 / 跳过 1 / 失败 0）" in reply
+    assert "- 领取挂机收益：成功（rewards=3, begin_ts=1796173000）" in reply
+    assert "- 快速游猎：已跳过（快速游猎券不足）" in reply
+    assert "- 查询可加入公会：成功（is_only_joinable=true, count=5）" in reply
+    assert "- 查询全部公会：成功（is_only_joinable=false, count=20）" in reply
+    assert "快速游猎券：2 -> 2" in reply
     assert sent[-1] == menu
     assert flow._sessions
-    assert cli.calls == login_calls
     assert not sent_files
-    assert flow.handle("测试群", [make_msg(4, "4")])
-    assert "已结束本次会话" in sent[-1]
-    assert not flow._sessions
+
+
+def test_business_menu_daily_mission_handles_partial_failure_reauth_and_exit(tmp_path):
+    # 1) 部分步骤失败时回报失败明细与错误码
+    cli = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(1, {
+            "ok": False,
+            "nickName": "测试小号",
+            "succeededCount": 1,
+            "skippedCount": 1,
+            "failedCount": 1,
+            "steps": [
+                {"RequestMsgId": 10443, "Operation": "HangUpReceive", "Code": 0, "Skipped": True, "SkipReason": "no_hangup_rewards"},
+                {"RequestMsgId": 10445, "Operation": "HangUpQuick", "Code": 1802, "Skipped": False, "Detail": "hangup_error"},
+                {"RequestMsgId": 30105, "Operation": "GuildSearch(all)", "Code": 0, "Skipped": False, "Detail": "count=10"},
+            ],
+        }, "", ""),
+    ])
+    flow, sent, _ = _make_example_flow(cli, tmp_path)
+    assert flow.handle("测试群", [make_msg(1, "游戏服务"), make_msg(2, "13800138000"), make_msg(3, "3")])
+    assert "每日任务部分失败（成功 1 / 跳过 1 / 失败 1）" in sent[-2]
+    assert "- 领取挂机收益：已跳过（无可领挂机奖励）" in sent[-2]
+    assert "- 快速游猎：失败（错误码 1802，hangup_error）" in sent[-2]
+    assert "业务菜单" in sent[-1]
+    assert flow._sessions
+
+    # 2) Token 失效提示重新手机验证
+    cli_reauth = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(2, {"ok": False, "requiresPhoneReauth": True}, "", ""),
+    ])
+    flow_reauth, sent_reauth, _ = _make_example_flow(cli_reauth, tmp_path)
+    assert flow_reauth.handle("测试群", [make_msg(10, "游戏服务"), make_msg(11, "13800138000"), make_msg(12, "3")])
+    assert "凭证已失效" in sent_reauth[-1]
+    assert not flow_reauth._sessions
+
+    # 3) 业务菜单选 5 结束会话
+    cli_exit = FakeCli([EnforceCliResult(0, {"loggedIn": True}, "", "")])
+    flow_exit, sent_exit, _ = _make_example_flow(cli_exit, tmp_path)
+    assert flow_exit.handle("测试群", [make_msg(20, "游戏服务"), make_msg(21, "13800138000"), make_msg(22, "5")])
+    assert "已结束本次会话" in sent_exit[-1]
+    assert not flow_exit._sessions
+
+
+def test_business_menu_ichiban_info_reports_boxes_and_errors(tmp_path):
+    cli = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(0, {
+            "ok": True,
+            "nickName": "夺宝小号",
+            "boxes": [
+                {
+                    "code": 0,
+                    "boxId": 38,
+                    "itemName": "神铸石",
+                    "serverId": 12,
+                    "serverBoxNum": 30,
+                    "singleDrawDiamondCost": 150,
+                    "remainingDiamondCost": 6150,
+                    "fullBoxDiamondCost": 12000,
+                    "normalLeftCount": 41,
+                    "normalMaxCount": 80,
+                    "normalProgress": "41 / 80",
+                },
+                {
+                    "code": 0,
+                    "boxId": 41,
+                    "itemName": "星辰核心",
+                    "serverId": 5,
+                    "serverBoxNum": 20,
+                    "singleDrawDiamondCost": 300,
+                    "remainingDiamondCost": 9000,
+                    "fullBoxDiamondCost": 24000,
+                    "normalLeftCount": 30,
+                    "normalMaxCount": 80,
+                    "normalProgress": "30 / 80",
+                },
+            ],
+        }, "", ""),
+    ])
+    flow, sent, _ = _make_example_flow(cli, tmp_path)
+    assert flow.handle("测试群", [make_msg(1, "游戏服务"), make_msg(2, "13800138000"), make_msg(3, "4")])
+    assert ["ichiban-info", "--account", "13800138000", "--http"] in cli.calls
+    reply = sent[-2]
+    assert "角色「夺宝小号」 钻石夺宝实时数据（共 2 个奖池）" in reply
+    assert "- 神铸石（奖池 38）：余量 41 / 80，第 12/30 箱，清箱 6,150 钻（单抽 150 / 满箱 12,000）" in reply
+    assert "- 星辰核心（奖池 41）：余量 30 / 80，第 5/20 箱，清箱 9,000 钻（单抽 300 / 满箱 24,000）" in reply
+    assert "业务菜单" in sent[-1]
+    assert flow._sessions
+
+    # 未找到活动等错误直接回报错误原因并回到业务菜单
+    cli_err = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(1, {"ok": False, "error": "当前活动列表中未找到钻石夺宝活动 (ActivityType_Ichiban=33)"}, "", ""),
+    ])
+    flow_err, sent_err, _ = _make_example_flow(cli_err, tmp_path)
+    assert flow_err.handle("测试群", [make_msg(10, "游戏服务"), make_msg(11, "13800138000"), make_msg(12, "获取夺宝数据")])
+    assert "未找到钻石夺宝活动" in sent_err[-2]
+    assert "业务菜单" in sent_err[-1]
+    assert flow_err._sessions
+
+    # 同一会话内连续执行 3（清理每日任务）再执行 4（获取夺宝数据），最后选 5 结束
+    cli_chain = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(0, {
+            "ok": True, "nickName": "连招小号", "succeededCount": 1, "skippedCount": 0, "failedCount": 0,
+            "steps": [{"RequestMsgId": 10443, "Operation": "HangUpReceive", "Code": 0, "Skipped": False}],
+        }, "", ""),
+        EnforceCliResult(0, {
+            "ok": True, "nickName": "连招小号",
+            "boxes": [{"code": 0, "boxId": 38, "itemName": "神铸石", "normalProgress": "10 / 80", "serverId": 1, "serverBoxNum": 10, "remainingDiamondCost": 1500, "singleDrawDiamondCost": 150, "fullBoxDiamondCost": 12000}],
+        }, "", ""),
+    ])
+    flow_chain, sent_chain, _ = _make_example_flow(cli_chain, tmp_path)
+    assert flow_chain.handle("测试群", [make_msg(30, "游戏服务"), make_msg(31, "13800138000")])
+    assert flow_chain.handle("测试群", [make_msg(32, "3")])
+    assert "每日任务执行完成" in sent_chain[-2] and "业务菜单" in sent_chain[-1]
+    assert flow_chain.handle("测试群", [make_msg(33, "4")])
+    assert "神铸石" in sent_chain[-2] and "业务菜单" in sent_chain[-1]
+    assert flow_chain.handle("测试群", [make_msg(34, "5")])
+    assert "已结束本次会话" in sent_chain[-1]
+    assert not flow_chain._sessions
+
+    # Token 失效提示重新手机验证
+    cli_reauth = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(2, {"ok": False, "requiresPhoneReauth": True}, "", ""),
+    ])
+    flow_reauth, sent_reauth, _ = _make_example_flow(cli_reauth, tmp_path)
+    assert flow_reauth.handle("测试群", [make_msg(20, "游戏服务"), make_msg(21, "13800138000"), make_msg(22, "4")])
+    assert "凭证已失效" in sent_reauth[-1]
+    assert not flow_reauth._sessions
 
 
 @pytest.mark.parametrize(("selection", "runs_args"), [("69 2", ["--runs", "2"]), ("69", [])])
@@ -755,21 +947,25 @@ def test_guild_report_error_and_empty_responses_give_clear_error_reply(tmp_path)
         (
             EnforceCliResult(1, {"ok": False, "code": 455, "error": "GuildNotJoined"}, "", ""),
             "尚未加入公会",
+            True,
         ),
         (
             EnforceCliResult(2, {"ok": False, "requiresPhoneReauth": True}, "", ""),
             "凭证已失效",
+            False,
         ),
         (
             EnforceCliResult(0, {"ok": True, "guildName": "", "members": [], "bossScores": []}, "", ""),
             "未获取到工会魔物信息",
+            True,
         ),
         (
             EnforceCliResult(-1, {"ok": False, "error": "账号服务请求超时"}, "", ""),
             "账号服务请求超时",
+            True,
         ),
     ]
-    for idx, (cli_res, expected_substr) in enumerate(cases):
+    for idx, (cli_res, expected_substr, stays_in_menu) in enumerate(cases):
         cli = FakeCli([
             EnforceCliResult(
                 0,
@@ -788,6 +984,11 @@ def test_guild_report_error_and_empty_responses_give_clear_error_reply(tmp_path)
         assert flow.handle("测试群", [make_msg(1, "游戏服务")]) is True
         assert flow.handle("测试群", [make_msg(2, "13800138000")]) is True
         assert flow.handle("测试群", [make_msg(3, "1")]) is True
-        assert expected_substr in sent[-1]
+        if stays_in_menu:
+            assert expected_substr in sent[-2]
+            assert "业务菜单" in sent[-1]
+            assert flow._sessions
+        else:
+            assert expected_substr in sent[-1]
+            assert not flow._sessions
         assert not sent_files
-        assert not flow._sessions

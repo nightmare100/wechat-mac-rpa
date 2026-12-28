@@ -80,10 +80,16 @@
           "key": "3",
           "aliases": ["清理每日任务", "清理每日任务-小号稳定性测试", "清理每日任务(VIP)", "清理每日任务(VIP)-未开发"],
           "label": "清理每日任务-小号稳定性测试",
-          "next": "reply_vip_daily_unavailable"
+          "next": "cmd_daily_mission"
         },
         {
           "key": "4",
+          "aliases": ["获取夺宝数据", "夺宝数据", "夺宝", "钻石夺宝"],
+          "label": "获取夺宝数据",
+          "next": "cmd_ichiban_info"
+        },
+        {
+          "key": "5",
           "aliases": ["结束会话", "结束"],
           "label": "结束会话",
           "next": "reply_end_session"
@@ -92,7 +98,12 @@
     },
     "cmd_guild_report": {
       "type": "command",
-      "handler": "game.guild_report"
+      "handler": "game.guild_report",
+      "on_return": {
+        "ok": "business_menu",
+        "empty": "business_menu",
+        "error": "business_menu"
+      }
     },
     "input_farm_stage": {
       "type": "input",
@@ -110,10 +121,21 @@
         "error": "business_menu"
       }
     },
-    "reply_vip_daily_unavailable": {
-      "type": "reply",
-      "text": "清理每日任务(VIP) 暂未开放。",
-      "next": "business_menu"
+    "cmd_daily_mission": {
+      "type": "command",
+      "handler": "game.daily_mission",
+      "on_return": {
+        "ok": "business_menu",
+        "error": "business_menu"
+      }
+    },
+    "cmd_ichiban_info": {
+      "type": "command",
+      "handler": "game.ichiban_info",
+      "on_return": {
+        "ok": "business_menu",
+        "error": "business_menu"
+      }
     },
     "reply_end_session": {
       "type": "reply",

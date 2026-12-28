@@ -148,6 +148,12 @@ class EnforceCliClient:
     def guild_report(self, account: str) -> EnforceCliResult:
         return self._run_account(account, ["guild-report", "--account", account, "--http"])
 
+    def daily_mission(self, account: str) -> EnforceCliResult:
+        return self._run_account(account, ["daily-mission", "--account", account, "--http"])
+
+    def ichiban_info(self, account: str) -> EnforceCliResult:
+        return self._run_account(account, ["ichiban-info", "--account", account, "--http"])
+
     def battle_chapters(self) -> EnforceCliResult:
         return self.run(["battle-chapters"])
 
@@ -225,6 +231,160 @@ def _farm_result(result: EnforceCliResult, chapter: int) -> str:
     if type(remaining) is int and type(maximum) is int:
         reply += f"\n剩余体力 {remaining}/{maximum}。"
     return reply
+
+
+_DAILY_MISSION_STEP_LABELS = {
+    "HangUpReceive": "领取挂机收益",
+    "HangUpQuick": "快速游猎",
+    "GuildSearch(joinable)": "查询可加入公会",
+    "GuildSearch(all)": "查询全部公会",
+}
+
+_DAILY_MISSION_SKIP_REASONS = {
+    "no_hangup_rewards": "无可领挂机奖励",
+    "quick_hunt_ticket_not_enough": "快速游猎券不足",
+}
+
+
+def _format_daily_mission_result(result: EnforceCliResult, role_name: str = "") -> tuple[str, str]:
+    payload = result.payload
+    if payload.get("errorCode") == "ACCOUNT_BUSY":
+        return ("error", "这个游戏账号正在刷图，请等待当前任务结束。")
+    if result.returncode == 2 or payload.get("requiresPhoneReauth") is True:
+        return (
+            "need_reauth",
+            "清理每日任务失败：账号登录凭证已失效，请重新发送「游戏服务」进行手机验证码登录。",
+        )
+
+    steps = payload.get("steps")
+    if not isinstance(steps, list) or not steps:
+        if result.returncode == 0 and payload.get("ok") is True:
+            name = " ".join(str(payload.get("nickName") or role_name or "").split())
+            role = f"角色「{name}」" if name else "当前账号"
+            return ("ok", f"{role} 每日任务执行完成。")
+        err = payload.get("error") or f"错误码 {payload.get('code', result.returncode)}"
+        return ("error", f"清理每日任务失败：{err}。")
+
+    step_lines: list[str] = []
+    succeeded = 0
+    skipped = 0
+    failed = 0
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        op = str(step.get("Operation") or step.get("operation") or "").strip()
+        label = _DAILY_MISSION_STEP_LABELS.get(op, op or "未知步骤")
+        is_skipped = bool(step.get("Skipped") if "Skipped" in step else step.get("skipped", False))
+        code = step.get("Code") if "Code" in step else step.get("code", 0)
+        skip_reason = str(step.get("SkipReason") or step.get("skipReason") or "").strip()
+        detail = str(step.get("Detail") or step.get("detail") or "").strip()
+
+        if is_skipped:
+            skipped += 1
+            reason_text = _DAILY_MISSION_SKIP_REASONS.get(skip_reason, skip_reason)
+            suffix = f"（{reason_text}）" if reason_text else ""
+            step_lines.append(f"- {label}：已跳过{suffix}")
+        elif code == 0:
+            succeeded += 1
+            suffix = f"（{detail}）" if detail else ""
+            step_lines.append(f"- {label}：成功{suffix}")
+        else:
+            failed += 1
+            detail_part = f"，{detail}" if detail else ""
+            step_lines.append(f"- {label}：失败（错误码 {code}{detail_part}）")
+
+    if type(payload.get("succeededCount")) is int:
+        succeeded = payload["succeededCount"]
+    if type(payload.get("skippedCount")) is int:
+        skipped = payload["skippedCount"]
+    if type(payload.get("failedCount")) is int:
+        failed = payload["failedCount"]
+
+    name = " ".join(str(payload.get("nickName") or role_name or "").split())
+    role = f"角色「{name}」" if name else "当前账号"
+    ok = result.returncode == 0 and payload.get("ok") is True and failed == 0
+    header = (
+        f"{role} 每日任务执行完成（成功 {succeeded} / 跳过 {skipped} / 失败 {failed}）："
+        if ok
+        else f"{role} 每日任务部分失败（成功 {succeeded} / 跳过 {skipped} / 失败 {failed}）："
+    )
+    lines = [header, *step_lines]
+    ticket_before = payload.get("quickHuntTicketBefore")
+    ticket_after = payload.get("quickHuntTicketAfter")
+    if type(ticket_before) is int and type(ticket_after) is int:
+        lines.append(f"快速游猎券：{ticket_before} -> {ticket_after}")
+    return ("ok" if ok else "error", "\n".join(lines))
+
+
+def _format_ichiban_info_result(result: EnforceCliResult, role_name: str = "") -> tuple[str, str]:
+    payload = result.payload
+    if payload.get("errorCode") == "ACCOUNT_BUSY":
+        return ("error", "这个游戏账号正在刷图，请等待当前任务结束。")
+    if result.returncode == 2 or payload.get("requiresPhoneReauth") is True:
+        return (
+            "need_reauth",
+            "获取夺宝数据失败：账号登录凭证已失效，请重新发送「游戏服务」进行手机验证码登录。",
+        )
+
+    boxes = payload.get("boxes")
+    if not isinstance(boxes, list) or not boxes:
+        err = payload.get("error") or f"错误码 {payload.get('code', result.returncode)}"
+        return ("error", f"获取夺宝数据失败：{err}。")
+
+    box_lines: list[str] = []
+    failed = 0
+    for entry in boxes:
+        if not isinstance(entry, dict):
+            continue
+        box_id = entry.get("boxId")
+        item_name = str(entry.get("itemName") or "").strip() or (f"奖池 {box_id}" if box_id is not None else "未知奖池")
+        label = f"{item_name}（奖池 {box_id}）" if box_id is not None and item_name != f"奖池 {box_id}" else item_name
+        code = entry.get("code", 0)
+        if code != 0:
+            failed += 1
+            box_lines.append(f"- {label}：查询失败（错误码 {code}）")
+            continue
+
+        progress = str(entry.get("normalProgress") or "").strip()
+        if not progress:
+            left = entry.get("normalLeftCount")
+            maximum = entry.get("normalMaxCount")
+            if type(left) is int and type(maximum) is int:
+                progress = f"{left} / {maximum}"
+        parts: list[str] = []
+        if progress:
+            parts.append(f"余量 {progress}")
+        server_id = entry.get("serverId")
+        server_box_num = entry.get("serverBoxNum")
+        if type(server_id) is int and type(server_box_num) is int and server_box_num > 0:
+            parts.append(f"第 {server_id}/{server_box_num} 箱")
+        elif type(server_box_num) is int and server_box_num > 0:
+            parts.append(f"总箱数 {server_box_num}")
+
+        remaining = entry.get("remainingDiamondCost")
+        single = entry.get("singleDrawDiamondCost")
+        full = entry.get("fullBoxDiamondCost")
+        if type(remaining) is int:
+            cost_detail: list[str] = []
+            if type(single) is int:
+                cost_detail.append(f"单抽 {single:,}")
+            if type(full) is int:
+                cost_detail.append(f"满箱 {full:,}")
+            suffix = f"（{' / '.join(cost_detail)}）" if cost_detail else ""
+            parts.append(f"清箱 {remaining:,} 钻{suffix}")
+
+        summary = "，".join(parts) if parts else "查询成功"
+        box_lines.append(f"- {label}：{summary}")
+
+    name = " ".join(str(payload.get("nickName") or role_name or "").split())
+    role = f"角色「{name}」" if name else "当前账号"
+    ok = result.returncode == 0 and payload.get("ok") is True and failed == 0
+    header = (
+        f"{role} 钻石夺宝实时数据（共 {len(box_lines)} 个奖池）："
+        if ok
+        else f"{role} 钻石夺宝实时数据（部分奖池查询失败）："
+    )
+    return ("ok" if ok else "error", "\n".join([header, *box_lines]))
 
 
 def _resolve_excel_delivery_policy(group_config, origin_chat: str) -> tuple[int, str, str]:
@@ -436,13 +596,13 @@ def register_account_handlers(
         if payload.get("code") == 455:
             return CommandResult(
                 outcome="error",
-                reply="获取工会魔物信息失败：当前角色尚未加入公会，本次会话已结束。",
+                reply="获取工会魔物信息失败：当前角色尚未加入公会。",
             )
         if res.returncode != 0 or payload.get("ok") is not True:
             err = payload.get("error") or f"错误码 {payload.get('code', res.returncode)}"
             return CommandResult(
                 outcome="error",
-                reply=f"获取工会魔物信息失败：{err}，本次会话已结束。",
+                reply=f"获取工会魔物信息失败：{err}。",
             )
 
         group_scope = (ctx.message.chatroom_id or ctx.chat_name or "").strip()
@@ -456,7 +616,7 @@ def register_account_handlers(
                 )
             )
         except GuildExcelError as exc:
-            return CommandResult(outcome="empty", reply=f"{exc} 本次会话已结束。")
+            return CommandResult(outcome="empty", reply=f"{exc}")
         except Exception:
             _LOG.exception("[EnforceCli] 导出工会魔物 Excel 失败")
             return CommandResult(
@@ -500,9 +660,29 @@ def register_account_handlers(
             data={"guild_name": actual_sheet, "excel_file": filename},
         )
 
+    def daily_mission(ctx: MenuContext) -> CommandResult:
+        phone = str(ctx.state.get("phone", "")).strip()
+        if not phone:
+            return CommandResult(outcome="error", reply="清理每日任务失败：缺少已登录账号信息，本次会话已结束。")
+        res = cli.daily_mission(phone)
+        role_name = str(ctx.state.get("role_name") or "").strip()
+        outcome, reply = _format_daily_mission_result(res, role_name=role_name)
+        return CommandResult(outcome=outcome, reply=reply)
+
+    def ichiban_info(ctx: MenuContext) -> CommandResult:
+        phone = str(ctx.state.get("phone", "")).strip()
+        if not phone:
+            return CommandResult(outcome="error", reply="获取夺宝数据失败：缺少已登录账号信息，本次会话已结束。")
+        res = cli.ichiban_info(phone)
+        role_name = str(ctx.state.get("role_name") or "").strip()
+        outcome, reply = _format_ichiban_info_result(res, role_name=role_name)
+        return CommandResult(outcome=outcome, reply=reply)
+
     registry.register("account.check_status", check_status)
     registry.register("account.login_token", login_token)
     registry.register("account.send_sms", send_sms)
     registry.register("account.login_phone", login_phone)
     registry.register("game.guild_report", guild_report)
     registry.register("game.farm_stage", farm_stage)
+    registry.register("game.daily_mission", daily_mission)
+    registry.register("game.ichiban_info", ichiban_info)
