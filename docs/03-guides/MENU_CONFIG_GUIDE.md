@@ -150,7 +150,8 @@
 | `account.login_phone` | `phone`、`captcha` | `login-phone --phone <phone> --captcha <captcha> --http` | `logged_in`：登录成功且已实名<br>`need_realname`：返回 `requiresRealName: true`（不提供实名服务，直接告知并结束）<br>`captcha_invalid`：错误码 `20022` 验证码无效/过期<br>`rate_limited`：错误码 `20021` 次数超限<br>`error`：其他登录失败 | `logged_in` 时写入 `uid`、`nick_name`、`display_name` 并回复含昵称的成功文案；`captcha_invalid` 可在 `on_return` 配回 `input_captcha` 重输 |
 | `game.guild_report` | `phone` | `guild-report --account <phone> --http` | `ok`：成功写入 `mm-dd.xlsx`（工作表名为工会名）并按群 Excel 策略回发<br>`need_reauth`：退出码 `2` 或 `requiresPhoneReauth: true`<br>`empty`：返回数据为空<br>`error`：未加入公会（`code=455`）、接口失败或发文件失败 | 与 `GuildExcelFlow` 共享 `data/guild_excel/workbooks/` 目录；战力按 `m`、魔物得分按 `m/b/t` 格式化，同名工会表覆盖更新，支持 `guild_excel_min_sheets` / `guild_excel_target_chat` |
 | `game.daily_mission` | `phone`、`role_name` | `daily-mission --account <phone> --http` | `ok`：全部已执行步骤成功（含因无可领奖励或游猎券不足而跳过）<br>`need_reauth`：退出码 `2` 或 `requiresPhoneReauth: true`<br>`error`：账号正在刷图、部分步骤失败或接口异常 | 汇总每步结果（领取挂机收益、快速游猎、查询可加入公会、查询全部公会）与快速游猎券变化并回复 |
-| `game.ichiban_info` | `phone`、`role_name` | `ichiban-info --account <phone> --http` | `ok`：全部奖池查询成功<br>`need_reauth`：退出码 `2` 或 `requiresPhoneReauth: true`<br>`error`：账号正在刷图、未找到夺宝活动、部分奖池失败或接口异常 | 汇总各奖池物品名、余量、当前箱号/总箱数及清箱/单抽/满箱所需钻石并回复 |
+| `game.ichiban_info` | `phone`、`role_name` | `ichiban-info --account <phone> --http` | `ok`：全部奖池查询成功（进入 `input_ichiban_watch` 提示指定监听 `box_id`）<br>`need_reauth`：退出码 `2` 或 `requiresPhoneReauth: true`<br>`error`：账号正在刷图、未找到夺宝活动、部分奖池失败或接口异常 | 汇总各奖池物品名、余量、当前箱号/总箱数及清箱/单抽/满箱所需钻石，并将基线快照写入 `state` |
+| `game.ichiban_watch` | `phone`、`ichiban_watch_box_ids`、`ichiban_snapshots` | 后台每 2～4 秒随机轮询 `ichiban-info --account <phone> --http --box-ids <csv>` | `retry`：输入的 `box_id` 格式非法<br>`error`：缺少已登录账号 | 持续监听 10 分钟，指定 `box` 数据变化时立即推流提醒当前余量与清箱成本；到期自动结束并通知；监听期间可回复 `取消监听`/`取消`/`停止`/`退出`/`0` 提前取消 |
 
 ### 2. 内置示例命令（`src/bot/menu_handlers.py`）
 
@@ -186,8 +187,10 @@ flowchart TD
     FI --> FC["校验 6 分钟关卡 -> 后台执行 batch-combat -> 回报结果"]
     BM -->|"3 / 清理每日任务-小号稳定性测试"| DM["command: game.daily_mission (--http) -> 回报步骤与游猎券结果 -> 回到业务菜单"]
     DM --> BM
-    BM -->|"4 / 获取夺宝数据"| IB["command: game.ichiban_info (--http) -> 回报各奖池余量与钻石成本 -> 回到业务菜单"]
-    IB --> BM
+    BM -->|"4 / 获取夺宝数据"| IB["command: game.ichiban_info (--http) -> 回报各奖池余量与钻石成本"]
+    IB -->|ok| IWI["input: input_ichiban_watch (输入 box_id，多个逗号分隔；返回可回业务菜单)"]
+    IWI --> IWC["command: game.ichiban_watch -> 后台 2~4s 随机轮询 10 分钟，变化即提醒，可发取消监听"]
+    IB -->|error| BM
     BM -->|"5 / 结束会话"| EEND["reply: reply_end_session -> 结束"]
 ```
 

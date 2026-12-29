@@ -1096,11 +1096,7 @@ class WeChatBot:
                 menu_flow.poll(
                     chat_name,
                     result.chatroom_id,
-                    allowed=(
-                        self._group_feature_enabled(chat_name, "menu_flow", self._menu_flow_global_enabled())
-                        and (not self.sender.silent_mode or self.sender.in_silent_whitelist(chat_name))
-                        and chat_name not in {_normalize_chat_name(c) for c in self.no_reply_chats}
-                    ),
+                    allowed=self._menu_flow_chat_allowed(chat_name),
                 )
 
             retry_key = (chat_name, result.chatroom_id)
@@ -2025,7 +2021,7 @@ class WeChatBot:
                 if self._tick_id > 0 and self._tick_id % 60 == 0:
                     from src.utils.qwen_client import QwenClient
                     QwenClient.log_token_stats(self.logger.runtime_logger)
-                time.sleep(max(0.0, interval - (time.monotonic() - tick_started)))
+                self._sleep_with_menu_wakeup(max(0.0, interval - (time.monotonic() - tick_started)))
         finally:
             reminders = getattr(self, "personal_reminder_pusher", None)
             if reminders is not None:
@@ -2039,6 +2035,43 @@ class WeChatBot:
             mood_engine = getattr(self, "mood_engine", None)
             if mood_engine is not None:
                 mood_engine.store.close()
+            menu_flow = getattr(self, "menu_flow", None)
+            if menu_flow is not None and hasattr(menu_flow, "shutdown"):
+                menu_flow.shutdown()
+
+    def _menu_flow_chat_allowed(self, chat_name: str) -> bool:
+        return (
+            self._group_feature_enabled(chat_name, "menu_flow", self._menu_flow_global_enabled())
+            and (not self.sender.silent_mode or self.sender.in_silent_whitelist(chat_name))
+            and _normalize_chat_name(chat_name) not in {_normalize_chat_name(c) for c in self.no_reply_chats}
+        )
+
+    def _sleep_with_menu_wakeup(self, duration: float) -> None:
+        """在主循环空闲等待期间响应菜单后台推流唤醒，第一时间在主线程发出微信消息。"""
+        menu_flow = getattr(self, "menu_flow", None)
+        if menu_flow is None or not hasattr(menu_flow, "wait_for_outbound"):
+            if duration > 0:
+                time.sleep(duration)
+            return
+        deadline = time.monotonic() + max(0.0, duration)
+        while self.running:
+            if menu_flow.has_pending_outbound():
+                try:
+                    delivered = menu_flow.poll_all(self._menu_flow_chat_allowed)
+                except Exception as exc:
+                    self.logger.error(f"菜单后台推流投递异常: {exc}", exc_info=True)
+                    delivered = False
+                if not delivered and menu_flow.has_pending_outbound():
+                    # 发送失败时退避到下一轮 tick，避免在空闲等待里紧循环狂试微信 UI
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not menu_flow.wait_for_outbound(remaining):
+                break
 
     def _check_sleep(self, now: datetime) -> bool:
         """返回当前是否休眠；进入/醒来时记日志，醒来时开始「积压消息不回复」。"""

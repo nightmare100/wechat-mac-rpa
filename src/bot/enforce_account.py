@@ -6,12 +6,15 @@ import json
 import logging
 import os
 import random
+import re
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Event, Lock
+from time import monotonic
 from typing import Any, Callable
 
 from src.bot.guild_excel import GuildExcelError, _OUTBOX, write_guild_report_to_workbook
@@ -21,6 +24,10 @@ _LOG = logging.getLogger(__name__)
 
 ENFORCE_CLI_DLL_ENV = "ENFORCE_CLI_DLL"
 DOTNET_BIN_ENV = "DOTNET_BIN"
+ICHIBAN_WATCH_DURATION_SECONDS = 600.0
+ICHIBAN_WATCH_POLL_RANGE = (2.0, 4.0)
+ICHIBAN_WATCH_CANCEL_KEYWORDS = ("取消", "取消监听", "停止监听", "停止", "退出", "0")
+_ICHIBAN_WATCH_MAX_CONSECUTIVE_ERRORS = 10
 
 
 @dataclass(frozen=True)
@@ -151,8 +158,11 @@ class EnforceCliClient:
     def daily_mission(self, account: str) -> EnforceCliResult:
         return self._run_account(account, ["daily-mission", "--account", account, "--http"])
 
-    def ichiban_info(self, account: str) -> EnforceCliResult:
-        return self._run_account(account, ["ichiban-info", "--account", account, "--http"])
+    def ichiban_info(self, account: str, box_ids: Sequence[int] | None = None) -> EnforceCliResult:
+        args = ["ichiban-info", "--account", account, "--http"]
+        if box_ids:
+            args.extend(["--box-ids", ",".join(str(bid) for bid in box_ids)])
+        return self._run_account(account, args)
 
     def battle_chapters(self) -> EnforceCliResult:
         return self.run(["battle-chapters"])
@@ -316,6 +326,95 @@ def _format_daily_mission_result(result: EnforceCliResult, role_name: str = "") 
     return ("ok" if ok else "error", "\n".join(lines))
 
 
+def _parse_ichiban_box_ids(raw: str) -> list[int]:
+    tokens = [part.strip() for part in re.split(r"[,，]+", raw or "") if part.strip()]
+    if not tokens:
+        return []
+    box_ids: list[int] = []
+    seen: set[int] = set()
+    for token in tokens:
+        if not token.isascii() or not token.isdecimal() or len(token) > 10:
+            return []
+        value = int(token)
+        if not 0 < value <= 2_147_483_647:
+            return []
+        if value not in seen:
+            seen.add(value)
+            box_ids.append(value)
+    return box_ids
+
+
+def _ichiban_box_snapshot(entry: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        entry.get("serverId"),
+        entry.get("serverBoxNum"),
+        entry.get("normalLeftCount"),
+        entry.get("normalMaxCount"),
+        entry.get("remainingDiamondCost"),
+        entry.get("lastRewardLeft"),
+    )
+
+
+def _format_ichiban_box_line(entry: dict[str, Any], *, prev_left: int | None = None) -> str:
+    box_id = entry.get("boxId")
+    item_name = str(entry.get("itemName") or "").strip() or (f"奖池 {box_id}" if box_id is not None else "未知奖池")
+    label = f"{item_name}（奖池 {box_id}）" if box_id is not None and item_name != f"奖池 {box_id}" else item_name
+    code = entry.get("code", 0)
+    if code != 0:
+        return f"- {label}：查询失败（错误码 {code}）"
+
+    left = entry.get("normalLeftCount")
+    maximum = entry.get("normalMaxCount")
+    progress = str(entry.get("normalProgress") or "").strip()
+    if type(prev_left) is int and type(left) is int and prev_left != left:
+        if type(maximum) is int:
+            progress_text = f"余量 {prev_left} -> {left} / {maximum}"
+        else:
+            progress_text = f"余量 {prev_left} -> {left}"
+    else:
+        if not progress and type(left) is int and type(maximum) is int:
+            progress = f"{left} / {maximum}"
+        progress_text = f"余量 {progress}" if progress else ""
+
+    parts: list[str] = []
+    if progress_text:
+        parts.append(progress_text)
+    server_id = entry.get("serverId")
+    server_box_num = entry.get("serverBoxNum")
+    if type(server_id) is int and type(server_box_num) is int and server_box_num > 0:
+        parts.append(f"第 {server_id}/{server_box_num} 箱")
+    elif type(server_box_num) is int and server_box_num > 0:
+        parts.append(f"总箱数 {server_box_num}")
+
+    remaining = entry.get("remainingDiamondCost")
+    single = entry.get("singleDrawDiamondCost")
+    full = entry.get("fullBoxDiamondCost")
+    if type(remaining) is int:
+        cost_detail: list[str] = []
+        if type(single) is int:
+            cost_detail.append(f"单抽 {single:,}")
+        if type(full) is int:
+            cost_detail.append(f"满箱 {full:,}")
+        suffix = f"（{' / '.join(cost_detail)}）" if cost_detail else ""
+        parts.append(f"清箱 {remaining:,} 钻{suffix}")
+
+    summary = "，".join(parts) if parts else "查询成功"
+    return f"- {label}：{summary}"
+
+
+def _format_ichiban_watch_alert(
+    changed: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    role_name: str = "",
+) -> str:
+    name = " ".join(str(role_name or "").split())
+    role = f"角色「{name}」" if name else "当前账号"
+    lines = [f"{role} 夺宝奖池变化提醒："]
+    for prev_snap, entry in changed:
+        prev_left = prev_snap[2] if len(prev_snap) > 2 and type(prev_snap[2]) is int else None
+        lines.append(_format_ichiban_box_line(entry, prev_left=prev_left))
+    return "\n".join(lines)
+
+
 def _format_ichiban_info_result(result: EnforceCliResult, role_name: str = "") -> tuple[str, str]:
     payload = result.payload
     if payload.get("errorCode") == "ACCOUNT_BUSY":
@@ -336,45 +435,9 @@ def _format_ichiban_info_result(result: EnforceCliResult, role_name: str = "") -
     for entry in boxes:
         if not isinstance(entry, dict):
             continue
-        box_id = entry.get("boxId")
-        item_name = str(entry.get("itemName") or "").strip() or (f"奖池 {box_id}" if box_id is not None else "未知奖池")
-        label = f"{item_name}（奖池 {box_id}）" if box_id is not None and item_name != f"奖池 {box_id}" else item_name
-        code = entry.get("code", 0)
-        if code != 0:
+        if entry.get("code", 0) != 0:
             failed += 1
-            box_lines.append(f"- {label}：查询失败（错误码 {code}）")
-            continue
-
-        progress = str(entry.get("normalProgress") or "").strip()
-        if not progress:
-            left = entry.get("normalLeftCount")
-            maximum = entry.get("normalMaxCount")
-            if type(left) is int and type(maximum) is int:
-                progress = f"{left} / {maximum}"
-        parts: list[str] = []
-        if progress:
-            parts.append(f"余量 {progress}")
-        server_id = entry.get("serverId")
-        server_box_num = entry.get("serverBoxNum")
-        if type(server_id) is int and type(server_box_num) is int and server_box_num > 0:
-            parts.append(f"第 {server_id}/{server_box_num} 箱")
-        elif type(server_box_num) is int and server_box_num > 0:
-            parts.append(f"总箱数 {server_box_num}")
-
-        remaining = entry.get("remainingDiamondCost")
-        single = entry.get("singleDrawDiamondCost")
-        full = entry.get("fullBoxDiamondCost")
-        if type(remaining) is int:
-            cost_detail: list[str] = []
-            if type(single) is int:
-                cost_detail.append(f"单抽 {single:,}")
-            if type(full) is int:
-                cost_detail.append(f"满箱 {full:,}")
-            suffix = f"（{' / '.join(cost_detail)}）" if cost_detail else ""
-            parts.append(f"清箱 {remaining:,} 钻{suffix}")
-
-        summary = "，".join(parts) if parts else "查询成功"
-        box_lines.append(f"- {label}：{summary}")
+        box_lines.append(_format_ichiban_box_line(entry))
 
     name = " ".join(str(payload.get("nickName") or role_name or "").split())
     role = f"角色「{name}」" if name else "当前账号"
@@ -419,6 +482,10 @@ def register_account_handlers(
     outbox: Path | str | None = None,
     group_config=None,
     now_fn: Callable[[], datetime] | None = None,
+    watch_duration_seconds: float = ICHIBAN_WATCH_DURATION_SECONDS,
+    watch_poll_range: tuple[float, float] = ICHIBAN_WATCH_POLL_RANGE,
+    watch_clock: Callable[[], float] = monotonic,
+    watch_sleep: Callable[[Event, float], bool] | None = None,
 ) -> None:
     """向菜单注册表登记账号登录相关的 Python 命令。"""
     cli = client or EnforceCliClient()
@@ -676,7 +743,114 @@ def register_account_handlers(
         res = cli.ichiban_info(phone)
         role_name = str(ctx.state.get("role_name") or "").strip()
         outcome, reply = _format_ichiban_info_result(res, role_name=role_name)
-        return CommandResult(outcome=outcome, reply=reply)
+        data: dict[str, Any] = {}
+        boxes = res.payload.get("boxes")
+        if isinstance(boxes, list):
+            snapshots: dict[int, tuple[Any, ...]] = {}
+            for entry in boxes:
+                if isinstance(entry, dict) and entry.get("code", 0) == 0 and type(entry.get("boxId")) is int:
+                    snapshots[entry["boxId"]] = _ichiban_box_snapshot(entry)
+            if snapshots:
+                data["ichiban_snapshots"] = snapshots
+        nick = str(res.payload.get("nickName") or role_name or "").strip()
+        if nick:
+            data["ichiban_role_name"] = nick
+        return CommandResult(outcome=outcome, reply=reply, data=data or None)
+
+    def ichiban_watch(ctx: MenuContext) -> CommandResult:
+        phone = str(ctx.state.get("phone", "")).strip()
+        if not phone:
+            return CommandResult(outcome="error", reply="开启夺宝监听失败：缺少已登录账号，请重新发送「游戏服务」。")
+        box_ids = _parse_ichiban_box_ids(str(ctx.state.get("ichiban_watch_box_ids", "")))
+        if not box_ids:
+            return CommandResult(
+                outcome="retry",
+                reply="box_id 格式不正确，请输入正整数，多个用逗号分隔（例如「38,41」）。",
+            )
+
+        ids_text = ",".join(str(bid) for bid in box_ids)
+        target_set = set(box_ids)
+        role_name = str(ctx.state.get("ichiban_role_name") or ctx.state.get("role_name") or "").strip()
+        role_label = f"角色「{role_name}」" if role_name else "当前账号"
+        raw_snapshots = ctx.state.get("ichiban_snapshots")
+        initial_snapshots: dict[int, tuple[Any, ...]] = (
+            {
+                int(bid): snap
+                for bid, snap in raw_snapshots.items()
+                if int(bid) in target_set and isinstance(snap, tuple)
+            }
+            if isinstance(raw_snapshots, dict)
+            else {}
+        )
+        low_delay, high_delay = watch_poll_range
+        wait_fn = watch_sleep or (lambda ev, sec: ev.wait(sec))
+
+        def _watch_loop(emit: Callable[[str], None], cancel_event: Event) -> str:
+            last_snapshots = dict(initial_snapshots)
+            deadline = watch_clock() + watch_duration_seconds
+            consecutive_errors = 0
+            resolved_role = role_name
+
+            while not cancel_event.is_set():
+                remaining = deadline - watch_clock()
+                if remaining <= 0:
+                    break
+                delay = min(remaining, random.uniform(low_delay, high_delay))
+                if delay > 0 and wait_fn(cancel_event, delay):
+                    break
+                if cancel_event.is_set() or watch_clock() >= deadline:
+                    break
+
+                res = cli.ichiban_info(phone, box_ids=box_ids)
+                if cancel_event.is_set():
+                    break
+                payload = res.payload
+                if res.returncode == 2 or payload.get("requiresPhoneReauth") is True:
+                    return f"{role_label} 夺宝监听已停止：账号登录凭证已失效，请重新发送「游戏服务」进行手机验证码登录。"
+                if payload.get("errorCode") == "ACCOUNT_BUSY":
+                    continue
+
+                boxes = payload.get("boxes")
+                if not isinstance(boxes, list) or not boxes:
+                    consecutive_errors += 1
+                    if consecutive_errors >= _ICHIBAN_WATCH_MAX_CONSECUTIVE_ERRORS:
+                        err = payload.get("error") or f"错误码 {payload.get('code', res.returncode)}"
+                        return f"{role_label} 夺宝监听因连续查询失败已提前结束：{err}。"
+                    continue
+
+                consecutive_errors = 0
+                if payload.get("nickName"):
+                    resolved_role = str(payload["nickName"]).strip() or resolved_role
+
+                changed: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+                for entry in boxes:
+                    if not isinstance(entry, dict) or entry.get("code", 0) != 0:
+                        continue
+                    bid = entry.get("boxId")
+                    if type(bid) is not int or bid not in target_set:
+                        continue
+                    snap = _ichiban_box_snapshot(entry)
+                    prev = last_snapshots.get(bid)
+                    if prev is not None and prev != snap:
+                        changed.append((prev, entry))
+                    last_snapshots[bid] = snap
+
+                if changed and not cancel_event.is_set():
+                    emit(_format_ichiban_watch_alert(changed, role_name=resolved_role))
+
+            if cancel_event.is_set():
+                return ""
+            return f"{role_label} 夺宝监听已满 10 分钟（box_id：{ids_text}），监听已结束。"
+
+        return CommandResult(
+            reply=(
+                f"{role_label} 已开启夺宝监听（box_id：{ids_text}），每 2～4 秒轮询一次，持续 10 分钟，"
+                "数据变化时会第一时间提醒。监听期间可回复「取消监听」或「取消」提前停止。"
+            ),
+            background_stream=_watch_loop,
+            cancel_keywords=ICHIBAN_WATCH_CANCEL_KEYWORDS,
+            cancel_reply="已取消夺宝监听。",
+        )
 
     registry.register("account.check_status", check_status)
     registry.register("account.login_token", login_token)
@@ -686,3 +860,4 @@ def register_account_handlers(
     registry.register("game.farm_stage", farm_stage)
     registry.register("game.daily_mission", daily_mission)
     registry.register("game.ichiban_info", ichiban_info)
+    registry.register("game.ichiban_watch", ichiban_watch)

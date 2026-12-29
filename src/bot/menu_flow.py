@@ -6,9 +6,11 @@ import json
 import logging
 import os
 import re
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event, Lock
 from time import monotonic
 from typing import Any, Callable
 
@@ -74,6 +76,9 @@ class CommandResult:
     reply: str | None = None
     data: dict[str, Any] | None = None
     background: Callable[[], str] | None = None
+    background_stream: Callable[[Callable[[str], None], Event], str] | None = None
+    cancel_keywords: tuple[str, ...] = ()
+    cancel_reply: str = "已取消当前任务。"
 
 
 @dataclass
@@ -91,11 +96,44 @@ class MenuContext:
     send_file: Callable[[str, Path | str], ActionResult] | None = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class _PendingCommand:
     chat_name: str
     nickname: str
     future: Future[str]
+    after: tuple[int, int] = (0, 0)
+    outbox: deque[str] = field(default_factory=deque)
+    outbox_lock: Lock = field(default_factory=Lock)
+    cancel_event: Event | None = None
+    cancel_keywords: tuple[str, ...] = ()
+    cancel_reply: str = "已取消当前任务。"
+    on_notify: Callable[[], None] | None = None
+
+    def enqueue(self, text: str) -> None:
+        if not text:
+            return
+        with self.outbox_lock:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                return
+            self.outbox.append(text)
+        if self.on_notify is not None:
+            self.on_notify()
+
+    def has_outbox(self) -> bool:
+        with self.outbox_lock:
+            return bool(self.outbox)
+
+    def pop_message(self) -> str | None:
+        with self.outbox_lock:
+            return self.outbox.popleft() if self.outbox else None
+
+    def requeue_front(self, text: str) -> None:
+        with self.outbox_lock:
+            self.outbox.appendleft(text)
+
+    def clear_outbox(self) -> None:
+        with self.outbox_lock:
+            self.outbox.clear()
 
 
 def _normalize_result(raw: Any) -> CommandResult:
@@ -298,6 +336,7 @@ class MenuFlow:
         self._clock = clock
         self._sessions: dict[tuple[str, str], _Session] = {}
         self._pending_commands: dict[tuple[str, str], _PendingCommand] = {}
+        self._outbound_event = Event()
         self._worker: ThreadPoolExecutor | None = None
         self._worker_limit = 0
 
@@ -309,27 +348,91 @@ class MenuFlow:
             self._worker_limit = limit
         return self._worker.submit(work)
 
+    def has_pending_outbound(self) -> bool:
+        return any(
+            pending.has_outbox() or (pending.future is not None and pending.future.done())
+            for pending in list(self._pending_commands.values())
+        )
+
+    def wait_for_outbound(self, timeout: float) -> bool:
+        """Sleep up to timeout seconds, waking immediately when a background command has output."""
+        if self.has_pending_outbound():
+            self._outbound_event.clear()
+            return True
+        if timeout <= 0:
+            return False
+        triggered = self._outbound_event.wait(timeout)
+        if triggered:
+            self._outbound_event.clear()
+        return self.has_pending_outbound()
+
+    def _poll_entry(self, key: tuple[str, str], pending: _PendingCommand, *, allowed: bool) -> bool:
+        delivered = False
+        if not allowed:
+            if pending.cancel_event is not None:
+                pending.cancel_event.set()
+            pending.clear_outbox()
+            if pending.future is not None and pending.future.done():
+                self._pending_commands.pop(key, None)
+            return False
+        while True:
+            update = pending.pop_message()
+            if update is None:
+                break
+            if self._deliver_text(pending.chat_name, _address(pending.nickname, update)):
+                delivered = True
+            else:
+                pending.requeue_front(update)
+                break
+        if pending.future is None or not pending.future.done():
+            return delivered
+        try:
+            reply = pending.future.result()
+        except Exception:
+            _LOG.exception("菜单后台命令执行失败")
+            reply = "后台命令执行失败，请稍后再试。"
+        if not reply:
+            self._pending_commands.pop(key, None)
+            return delivered
+        if self._deliver_text(pending.chat_name, _address(pending.nickname, reply)):
+            self._pending_commands.pop(key, None)
+            delivered = True
+        return delivered
+
     def poll(
         self, chat_name: str, chatroom_id: str | None, *, allowed: bool,
     ) -> bool:
-        """Deliver a finished command in the originating conversation, on the Bot thread."""
+        """Deliver queued progress updates and finished commands for one chat on the Bot thread."""
         origin = chatroom_id or _normalize_chat_name(chat_name)
         delivered = False
         for key, pending in list(self._pending_commands.items()):
-            if key[0] != origin or not pending.future.done():
+            if key[0] != origin:
                 continue
-            if not allowed:
-                del self._pending_commands[key]
-                continue
-            try:
-                reply = pending.future.result()
-            except Exception:
-                _LOG.exception("菜单后台命令执行失败")
-                reply = "后台命令执行失败，请稍后再试。"
-            if self._deliver_text(pending.chat_name, _address(pending.nickname, reply)):
-                del self._pending_commands[key]
+            if self._poll_entry(key, pending, allowed=allowed):
                 delivered = True
         return delivered
+
+    def poll_all(self, is_allowed: Callable[[str], bool]) -> bool:
+        """Deliver queued progress updates and finished commands for all chats on the Bot thread."""
+        delivered = False
+        for key, pending in list(self._pending_commands.items()):
+            if not (pending.has_outbox() or (pending.future is not None and pending.future.done())):
+                continue
+            if self._poll_entry(key, pending, allowed=bool(is_allowed(pending.chat_name))):
+                delivered = True
+        return delivered
+
+    def shutdown(self) -> None:
+        """Cancel all active cancellable background watchers and release worker threads."""
+        for pending in list(self._pending_commands.values()):
+            if pending.cancel_event is not None:
+                pending.cancel_event.set()
+            pending.clear_outbox()
+        self._outbound_event.set()
+        if self._worker is not None:
+            self._worker.shutdown(wait=False)
+            self._worker = None
+            self._worker_limit = 0
 
     def _expire_if_needed(self, now: float) -> None:
         expired = [key for key, session in self._sessions.items() if now > session.expires_at]
@@ -379,6 +482,24 @@ class MenuFlow:
                 if not self._execute_from(chat_name, message, snapshot, trigger_target, session):
                     self._sessions.pop(key, None)
                     return True
+                handled = True
+                continue
+
+            # 1.5) 允许取消正在运行的可取消后台监听任务（仅响应启动之后的新消息）
+            pending = self._pending_commands.get(key)
+            if (
+                pending is not None
+                and pending.cancel_event is not None
+                and stamp > pending.after
+                and body in pending.cancel_keywords
+            ):
+                pending.cancel_event.set()
+                pending.clear_outbox()
+                reply = _address(message.sender, pending.cancel_reply)
+                if not self._deliver_text(chat_name, reply):
+                    return True
+                self._pending_commands.pop(key, None)
+                self.mark_replied(chat_name, message, reply)
                 handled = True
                 continue
 
@@ -554,11 +675,36 @@ class MenuFlow:
                     if not self._send_and_record(chat_name, message.sender, result.reply, replies):
                         return False
 
-                if result.background is not None:
-                    self._pending_commands[session.owner] = _PendingCommand(
-                        chat_name, message.sender,
-                        self._submit(result.background, snapshot.settings.max_concurrent_sessions),
+                if result.background_stream is not None:
+                    cancel_event = Event()
+                    pending = _PendingCommand(
+                        chat_name=chat_name,
+                        nickname=message.sender,
+                        future=None,  # type: ignore[arg-type]
+                        after=_stamp(message),
+                        cancel_event=cancel_event,
+                        cancel_keywords=result.cancel_keywords or settings.exit_keywords,
+                        cancel_reply=result.cancel_reply,
+                        on_notify=self._outbound_event.set,
                     )
+                    stream_fn = result.background_stream
+                    fut = self._submit(
+                        lambda: stream_fn(pending.enqueue, cancel_event),
+                        snapshot.settings.max_concurrent_sessions,
+                    )
+                    pending.future = fut
+                    self._pending_commands[session.owner] = pending
+                    fut.add_done_callback(lambda _: self._outbound_event.set())
+                    self._sessions.pop(session.owner, None)
+                    break
+
+                if result.background is not None:
+                    fut = self._submit(result.background, snapshot.settings.max_concurrent_sessions)
+                    self._pending_commands[session.owner] = _PendingCommand(
+                        chat_name, message.sender, fut,
+                        on_notify=self._outbound_event.set,
+                    )
+                    fut.add_done_callback(lambda _: self._outbound_event.set())
                     self._sessions.pop(session.owner, None)
                     break
 

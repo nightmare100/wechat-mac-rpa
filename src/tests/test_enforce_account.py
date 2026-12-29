@@ -139,8 +139,11 @@ class FakeCli:
     def daily_mission(self, account: str) -> EnforceCliResult:
         return self.run(["daily-mission", "--account", account, "--http"])
 
-    def ichiban_info(self, account: str) -> EnforceCliResult:
-        return self.run(["ichiban-info", "--account", account, "--http"])
+    def ichiban_info(self, account: str, box_ids=None) -> EnforceCliResult:
+        args = ["ichiban-info", "--account", account, "--http"]
+        if box_ids:
+            args.extend(["--box-ids", ",".join(str(bid) for bid in box_ids)])
+        return self.run(args)
 
     def battle_chapters(self) -> EnforceCliResult:
         return self.run(["battle-chapters"])
@@ -480,7 +483,14 @@ def test_menu_config_example_loads_and_matches_game_service():
     assert cfg.nodes["cmd_account_login_token"]["on_return"]["logged_in"] == "business_menu"
 
 
-def _make_example_flow(cli: FakeCli, tmp_path: Path, *, group_config=None, now_dt: datetime | None = None):
+def _make_example_flow(
+    cli: FakeCli,
+    tmp_path: Path,
+    *,
+    group_config=None,
+    now_dt: datetime | None = None,
+    **handler_kwargs,
+):
     example_path = Path(__file__).resolve().parents[2] / "data" / "menu_config.json.example"
     reg = MenuHandlerRegistry()
     register_account_handlers(
@@ -489,6 +499,7 @@ def _make_example_flow(cli: FakeCli, tmp_path: Path, *, group_config=None, now_d
         outbox=tmp_path / "guild_excel" / "outbox",
         group_config=group_config,
         now_fn=(lambda: now_dt) if now_dt is not None else None,
+        **handler_kwargs,
     )
     sent: list[str] = []
     sent_files: list[tuple[str, Path]] = []
@@ -829,6 +840,10 @@ def test_business_menu_ichiban_info_reports_boxes_and_errors(tmp_path):
     assert "角色「夺宝小号」 钻石夺宝实时数据（共 2 个奖池）" in reply
     assert "- 神铸石（奖池 38）：余量 41 / 80，第 12/30 箱，清箱 6,150 钻（单抽 150 / 满箱 12,000）" in reply
     assert "- 星辰核心（奖池 41）：余量 30 / 80，第 5/20 箱，清箱 9,000 钻（单抽 300 / 满箱 24,000）" in reply
+    assert "box_id" in sent[-1] and "10 分钟" in sent[-1]
+    assert flow._sessions
+    # 回复「返回」回到业务菜单
+    assert flow.handle("测试群", [make_msg(4, "返回")])
     assert "业务菜单" in sent[-1]
     assert flow._sessions
 
@@ -860,8 +875,10 @@ def test_business_menu_ichiban_info_reports_boxes_and_errors(tmp_path):
     assert flow_chain.handle("测试群", [make_msg(32, "3")])
     assert "每日任务执行完成" in sent_chain[-2] and "业务菜单" in sent_chain[-1]
     assert flow_chain.handle("测试群", [make_msg(33, "4")])
-    assert "神铸石" in sent_chain[-2] and "业务菜单" in sent_chain[-1]
-    assert flow_chain.handle("测试群", [make_msg(34, "5")])
+    assert "神铸石" in sent_chain[-2] and "box_id" in sent_chain[-1]
+    assert flow_chain.handle("测试群", [make_msg(34, "返回")])
+    assert "业务菜单" in sent_chain[-1]
+    assert flow_chain.handle("测试群", [make_msg(35, "5")])
     assert "已结束本次会话" in sent_chain[-1]
     assert not flow_chain._sessions
 
@@ -874,6 +891,144 @@ def test_business_menu_ichiban_info_reports_boxes_and_errors(tmp_path):
     assert flow_reauth.handle("测试群", [make_msg(20, "游戏服务"), make_msg(21, "13800138000"), make_msg(22, "4")])
     assert "凭证已失效" in sent_reauth[-1]
     assert not flow_reauth._sessions
+
+
+def test_ichiban_watch_polls_notifies_on_change_and_ends_after_10_minutes(tmp_path):
+    now = [0.0]
+    delays: list[float] = []
+
+    def fake_sleep(cancel_event: Event, sec: float) -> bool:
+        delays.append(sec)
+        now[0] += sec
+        return cancel_event.is_set()
+
+    box38_init = {
+        "code": 0, "boxId": 38, "itemName": "神铸石", "serverId": 12, "serverBoxNum": 30,
+        "singleDrawDiamondCost": 150, "remainingDiamondCost": 6150, "fullBoxDiamondCost": 12000,
+        "normalLeftCount": 41, "normalMaxCount": 80, "normalProgress": "41 / 80", "lastRewardLeft": 1,
+    }
+    box41_init = {
+        "code": 0, "boxId": 41, "itemName": "星辰核心", "serverId": 5, "serverBoxNum": 20,
+        "singleDrawDiamondCost": 300, "remainingDiamondCost": 9000, "fullBoxDiamondCost": 24000,
+        "normalLeftCount": 30, "normalMaxCount": 80, "normalProgress": "30 / 80", "lastRewardLeft": 1,
+    }
+    box38_changed = {
+        **box38_init,
+        "normalLeftCount": 39,
+        "normalProgress": "39 / 80",
+        "remainingDiamondCost": 5850,
+    }
+
+    cli = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(0, {"ok": True, "nickName": "夺宝小号", "boxes": [box38_init, box41_init]}, "", ""),
+        # 轮询 1：无变化
+        EnforceCliResult(0, {"ok": True, "nickName": "夺宝小号", "boxes": [box38_init, box41_init]}, "", ""),
+        # 轮询 2：box 38 余量 41 -> 39
+        EnforceCliResult(0, {"ok": True, "nickName": "夺宝小号", "boxes": [box38_changed, box41_init]}, "", ""),
+    ])
+    # 持续 9s、每次轮询 2~4s，确保跑完 2 次轮询后自然到期
+    flow, sent, _ = _make_example_flow(
+        cli,
+        tmp_path,
+        watch_duration_seconds=9.0,
+        watch_poll_range=(3.5, 3.5),
+        watch_clock=lambda: now[0],
+        watch_sleep=fake_sleep,
+    )
+    assert flow.handle("测试群", [make_msg(1, "游戏服务"), make_msg(2, "13800138000"), make_msg(3, "4")])
+    assert flow.handle("测试群", [make_msg(4, "38， 41")])
+    assert "已开启夺宝监听（box_id：38,41）" in sent[-1]
+    assert not flow._sessions
+    pending = next(iter(flow._pending_commands.values()))
+    pending.future.result(timeout=2)
+
+    assert flow.poll("测试群", "room@chatroom", allowed=True) is True
+    assert not flow._pending_commands
+    assert cli.calls.count(["ichiban-info", "--account", "13800138000", "--http", "--box-ids", "38,41"]) == 2
+    assert any("夺宝奖池变化提醒" in msg and "余量 41 -> 39 / 80" in msg and "5,850" in msg for msg in sent)
+    assert "夺宝监听已满 10 分钟（box_id：38,41），监听已结束。" in sent[-1]
+    assert all(2.0 <= d <= 4.0 or d <= 3.5 for d in delays)
+
+
+def test_ichiban_watch_can_be_cancelled_by_user(tmp_path):
+    entered_wait = Event()
+
+    def blocking_sleep(cancel_event: Event, sec: float) -> bool:
+        entered_wait.set()
+        return cancel_event.wait(timeout=5.0)
+
+    box38 = {
+        "code": 0, "boxId": 38, "itemName": "神铸石", "serverId": 12, "serverBoxNum": 30,
+        "singleDrawDiamondCost": 150, "remainingDiamondCost": 6150, "fullBoxDiamondCost": 12000,
+        "normalLeftCount": 41, "normalMaxCount": 80, "normalProgress": "41 / 80", "lastRewardLeft": 1,
+    }
+    cli = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(0, {"ok": True, "nickName": "夺宝小号", "boxes": [box38]}, "", ""),
+    ])
+    flow, sent, _ = _make_example_flow(
+        cli,
+        tmp_path,
+        watch_duration_seconds=600.0,
+        watch_poll_range=(2.0, 4.0),
+        watch_sleep=blocking_sleep,
+    )
+    assert flow.handle("测试群", [make_msg(1, "游戏服务"), make_msg(2, "13800138000"), make_msg(3, "4")])
+    assert flow.handle("测试群", [make_msg(4, "38")])
+    pending = next(iter(flow._pending_commands.values()))
+    assert entered_wait.wait(timeout=2)
+
+    assert flow.handle("测试群", [make_msg(5, "取消监听")]) is True
+    assert sent[-1] == "@甲 已取消夺宝监听。"
+    assert not flow._pending_commands
+    assert pending.future.result(timeout=2) == ""
+    assert flow.poll("测试群", "room@chatroom", allowed=True) is False
+
+
+def test_ichiban_watch_wakes_wait_for_outbound_immediately(tmp_path):
+    release_poll = Event()
+    finish_watch = Event()
+    polls = [0]
+
+    def gated_sleep(cancel_event: Event, sec: float) -> bool:
+        if polls[0] == 0:
+            release_poll.wait(timeout=2.0)
+            polls[0] += 1
+            return cancel_event.is_set()
+        finish_watch.wait(timeout=2.0)
+        return True
+
+    box38_init = {
+        "code": 0, "boxId": 38, "itemName": "神铸石", "serverId": 12, "serverBoxNum": 30,
+        "singleDrawDiamondCost": 150, "remainingDiamondCost": 6150, "fullBoxDiamondCost": 12000,
+        "normalLeftCount": 41, "normalMaxCount": 80, "normalProgress": "41 / 80", "lastRewardLeft": 1,
+    }
+    box38_changed = {**box38_init, "normalLeftCount": 40, "normalProgress": "40 / 80", "remainingDiamondCost": 6000}
+    cli = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(0, {"ok": True, "nickName": "秒推小号", "boxes": [box38_init]}, "", ""),
+        EnforceCliResult(0, {"ok": True, "nickName": "秒推小号", "boxes": [box38_changed]}, "", ""),
+    ])
+    flow, sent, _ = _make_example_flow(
+        cli,
+        tmp_path,
+        watch_duration_seconds=600.0,
+        watch_poll_range=(2.0, 4.0),
+        watch_sleep=gated_sleep,
+    )
+    assert flow.handle("测试群", [make_msg(1, "游戏服务"), make_msg(2, "13800138000"), make_msg(3, "4")])
+    assert flow.handle("测试群", [make_msg(4, "38")])
+
+    from time import monotonic as _mono
+    release_poll.set()
+    t0 = _mono()
+    assert flow.wait_for_outbound(timeout=5.0) is True
+    assert _mono() - t0 < 1.0
+    assert flow.poll_all(lambda chat: chat == "测试群") is True
+    assert "余量 41 -> 40 / 80" in sent[-1]
+    finish_watch.set()
+    flow._pending_commands[next(iter(flow._pending_commands))].future.result(timeout=2)
 
 
 @pytest.mark.parametrize(("selection", "runs_args"), [("69 2", ["--runs", "2"]), ("69", [])])

@@ -133,7 +133,23 @@
       "type": "command",
       "handler": "game.ichiban_info",
       "on_return": {
-        "ok": "business_menu",
+        "ok": "input_ichiban_watch",
+        "error": "business_menu"
+      }
+    },
+    "input_ichiban_watch": {
+      "type": "input",
+      "prompt": "请指定要监听的 box_id，多个用逗号分隔（例如「38,41」），监听时间 10 分钟，box 变化时会提醒。可回复「返回」回业务菜单，或「退出」结束。",
+      "field": "ichiban_watch_box_ids",
+      "pattern": "^\\d+(?:\\s*[,，]\\s*\\d+)*$",
+      "invalid_reply": "box_id 格式不正确，请输入正整数，多个用逗号分隔（例如「38,41」），或回复「返回」/「退出」。",
+      "next": "cmd_ichiban_watch"
+    },
+    "cmd_ichiban_watch": {
+      "type": "command",
+      "handler": "game.ichiban_watch",
+      "on_return": {
+        "retry": "input_ichiban_watch",
         "error": "business_menu"
       }
     },
