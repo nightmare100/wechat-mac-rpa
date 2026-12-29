@@ -357,8 +357,13 @@ def _ichiban_box_snapshot(entry: dict[str, Any]) -> tuple[Any, ...]:
 
 def _format_ichiban_box_line(entry: dict[str, Any], *, prev_left: int | None = None) -> str:
     box_id = entry.get("boxId")
-    item_name = str(entry.get("itemName") or "").strip() or (f"奖池 {box_id}" if box_id is not None else "未知奖池")
-    label = f"{item_name}（奖池 {box_id}）" if box_id is not None and item_name != f"奖池 {box_id}" else item_name
+    item_name = str(entry.get("itemName") or "").strip()
+    if box_id is not None and item_name:
+        label = f"[box_id={box_id}] {item_name}"
+    elif box_id is not None:
+        label = f"[box_id={box_id}]"
+    else:
+        label = item_name or "未知奖池"
     code = entry.get("code", 0)
     if code != 0:
         return f"- {label}：查询失败（错误码 {code}）"

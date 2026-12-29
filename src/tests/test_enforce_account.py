@@ -838,8 +838,8 @@ def test_business_menu_ichiban_info_reports_boxes_and_errors(tmp_path):
     assert ["ichiban-info", "--account", "13800138000", "--http"] in cli.calls
     reply = sent[-2]
     assert "角色「夺宝小号」 钻石夺宝实时数据（共 2 个奖池）" in reply
-    assert "- 神铸石（奖池 38）：余量 41 / 80，第 12/30 箱，清箱 6,150 钻（单抽 150 / 满箱 12,000）" in reply
-    assert "- 星辰核心（奖池 41）：余量 30 / 80，第 5/20 箱，清箱 9,000 钻（单抽 300 / 满箱 24,000）" in reply
+    assert "- [box_id=38] 神铸石：余量 41 / 80，第 12/30 箱，清箱 6,150 钻（单抽 150 / 满箱 12,000）" in reply
+    assert "- [box_id=41] 星辰核心：余量 30 / 80，第 5/20 箱，清箱 9,000 钻（单抽 300 / 满箱 24,000）" in reply
     assert "box_id" in sent[-1] and "10 分钟" in sent[-1]
     assert flow._sessions
     # 回复「返回」回到业务菜单
