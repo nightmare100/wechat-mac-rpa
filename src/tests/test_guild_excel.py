@@ -212,9 +212,9 @@ def test_screenshot_export_preserves_menu_write_during_recognition(tmp_path, mon
                     resume.set()
             screenshot_snapshot = flow.jobs[0][1].result(timeout=5)
             for path, expected in (
-                (menu_snapshot, ["菜单队"]),
-                (screenshot_snapshot, ["菜单队", "截图队"]),
-                (next(flow.workbooks.glob("*/12-11.xlsx")), ["菜单队", "截图队"]),
+                (menu_snapshot, ["菜单队", "KPI异常"]),
+                (screenshot_snapshot, ["菜单队", "KPI异常", "截图队"]),
+                (next(flow.workbooks.glob("*/12-11.xlsx")), ["菜单队", "KPI异常", "截图队"]),
             ):
                 book = load_workbook(path, read_only=True)
                 try:

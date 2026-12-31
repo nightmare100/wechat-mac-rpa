@@ -738,4 +738,82 @@ def test_true_send_failure_rolls_back_session_instead_of_triggering_busy_reply(t
     assert all("正在进行的会话" not in text for text in sent)
 
 
+def test_stale_duplicate_menu_input_before_prompt_is_not_consumed_by_next_input_node(tmp_path):
+    wall_now = [1798727900.0]
+    received_box_ids: list[str] = []
+    sent: list[str] = []
+    marked: list[int | None] = []
+
+    reg = MenuHandlerRegistry()
+
+    @reg.command("game.ichiban_info")
+    def ichiban_info(ctx: MenuContext):
+        # 模拟命令查询 + 推送耗时 26 秒，到 1798727959 才发出下一步提示
+        wall_now[0] = 1798727959.0
+        return CommandResult(outcome="ok", reply="夺宝实时数据")
+
+    @reg.command("game.ichiban_watch")
+    def ichiban_watch(ctx: MenuContext):
+        received_box_ids.append(str(ctx.state.get("ichiban_watch_box_ids", "")))
+        return CommandResult(outcome="ok", reply=f"已监听:{received_box_ids[-1]}")
+
+    cfg_path = tmp_path / "menu_config.json"
+    cfg_path.write_text(json.dumps({
+        "triggers": {"游戏服务": "business_menu"},
+        "nodes": {
+            "business_menu": {
+                "type": "menu",
+                "title": "业务菜单",
+                "items": [{"key": "4", "label": "获取夺宝数据", "next": "cmd_ichiban_info"}],
+            },
+            "cmd_ichiban_info": {
+                "type": "command",
+                "handler": "game.ichiban_info",
+                "on_return": {"ok": "input_ichiban_watch"},
+            },
+            "input_ichiban_watch": {
+                "type": "input",
+                "prompt": "请指定要监听的 box_id",
+                "field": "ichiban_watch_box_ids",
+                "pattern": "^\\d+(?:\\s*[,，]\\s*\\d+)*$",
+                "next": "cmd_ichiban_watch",
+            },
+            "cmd_ichiban_watch": {
+                "type": "command",
+                "handler": "game.ichiban_watch",
+            },
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+
+    flow = MenuFlow(
+        config=MenuConfig(cfg_path),
+        registry=reg,
+        send_text=lambda c, t: (sent.append(t), ActionResult(success=True))[1],
+        send_image=lambda c, p: ActionResult(success=True),
+        mark_replied=lambda c, m, r: marked.append(m.local_id),
+        wall_clock=lambda: wall_now[0],
+    )
+
+    # 1) 1798727900 打开业务菜单
+    assert flow.handle("测试群", [make_msg(2023, "游戏服务", created=1798727895)]) is True
+    # 2) 用户连发两次「4」（1798727930 与 1798727933），都在 1798727959 发出 box_id 提示之前
+    assert flow.handle("测试群", [
+        make_msg(2030, "4", created=1798727930),
+        make_msg(2032, "4", created=1798727933),
+    ]) is True
+    assert received_box_ids == []
+    assert marked == [2023, 2030, 2032]
+    assert "请指定要监听的 box_id" in sent[-1]
+
+    # 3) 跨 tick 又来一条早于提示发出时间的旧消息（1798727950），同样不应被当成 box_id
+    assert flow.handle("测试群", [make_msg(2035, "4", created=1798727950)]) is True
+    assert received_box_ids == []
+
+    # 4) 用户在提示发出之后（1798727965）输入真正的 box_id，正常受理
+    assert flow.handle("测试群", [make_msg(2036, "38,41", created=1798727965)]) is True
+    assert received_box_ids == ["38,41"]
+    assert sent[-1] == "@甲 已监听:38,41"
+
+
+
 

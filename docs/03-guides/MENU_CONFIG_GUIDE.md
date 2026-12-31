@@ -181,7 +181,7 @@ flowchart TD
     LP -->|need_realname| END5["告知暂不提供实名服务 -> 结束"]
     LP -->|captcha_invalid| C
     LP -->|rate_limited / error| END6["回复失败原因 -> 结束"]
-    BM -->|"1 / 工会魔物信息获取"| GR["command: game.guild_report (--http) -> 回到业务菜单（凭证失效则结束）"]
+    BM -->|"1 / 工会KPI获取"| GR["command: game.guild_report (--http) -> 回到业务菜单（凭证失效则结束）"]
     GR --> BM
     BM -->|"2 / 刷图(指定关卡) -高危封号"| FI["输入关卡编号与可选次数"]
     FI --> FC["校验 6 分钟关卡 -> 后台执行 batch-combat -> 回报结果"]

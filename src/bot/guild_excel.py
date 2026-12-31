@@ -62,6 +62,9 @@ _UNIT_MULTIPLIERS = {
 }
 _CLEAR_TOKENS = {"空", "清空", "无", "null", "none"}
 _SKILL = Path.home() / ".agents/skills/guild-monster-excel"
+KPI_ALERT_SHEET = "KPI异常"
+OFFLINE_ALERT_THRESHOLD_SECONDS = 24 * 3600
+DAILY_ACTIVE_ALERT_THRESHOLD = 400
 _OUTBOX = Path(__file__).resolve().parents[2] / "data" / "guild_excel" / "outbox"
 _WINDOW_MINUTES = 10
 _WINDOW_SECONDS = _WINDOW_MINUTES * 60
@@ -627,12 +630,12 @@ def _check_roster_overlap(output: Path, group_dir: Path, current_filename: str, 
 
 
 def _inspect_workbook_sheet(path: Path, sheet_name: str) -> tuple[int, int, int]:
-    """返回 (总工作表数, 该表成员数, 该表匹配到魔物得分的人数)。"""
+    """返回 (公会工作表数, 该表成员数, 该表匹配到魔物得分的人数)；不计入 KPI异常 辅助表。"""
     from openpyxl import load_workbook
 
     book = load_workbook(path, read_only=True)
     try:
-        sheet_count = len(book.sheetnames)
+        sheet_count = sum(1 for n in book.sheetnames if n.casefold() != KPI_ALERT_SHEET.casefold())
         target = next((n for n in book.sheetnames if n.casefold() == sheet_name.casefold()), None)
         if target is None:
             return sheet_count, 0, 0
@@ -851,8 +854,48 @@ def _parse_report_number(value) -> float | None:
     return num if math.isfinite(num) and num >= 0 else None
 
 
-def _extract_guild_report_rows(payload: dict) -> list[tuple[str, float | None, float | None]]:
-    """将 EnforceCli guild-report 返回的 members 与 bossScores 合并为 (name, power, score) 列表。"""
+def _parse_report_int(value) -> int | None:
+    num = _parse_report_number(value)
+    return int(round(num)) if num is not None else None
+
+
+def _parse_active_timestamp(value) -> float | None:
+    num = _parse_report_number(value)
+    if num is None or num <= 0:
+        return None
+    if num > 10_000_000_000:
+        num /= 1000.0
+    return num
+
+
+def _format_offline_duration(offline_seconds: float | None) -> str:
+    if offline_seconds is None:
+        return ""
+    total_seconds = max(0, int(offline_seconds))
+    if total_seconds < 60:
+        return "刚刚"
+    total_minutes = total_seconds // 60
+    if total_minutes < 60:
+        return f"{total_minutes}分钟"
+    total_hours, rem_minutes = divmod(total_minutes, 60)
+    if total_hours < 24:
+        return f"{total_hours}小时{rem_minutes}分" if rem_minutes else f"{total_hours}小时"
+    days, rem_hours = divmod(total_hours, 24)
+    return f"{days}天{rem_hours}小时" if rem_hours else f"{days}天"
+
+
+@dataclass(frozen=True)
+class _GuildReportMember:
+    name: str
+    power: float | None
+    score: float | None
+    daily_active: int | None = None
+    week_active: int | None = None
+    active_time: float | None = None
+
+
+def _extract_guild_report_members(payload: dict) -> list[_GuildReportMember]:
+    """将 EnforceCli guild-report 返回的 members 与 bossScores 合并为结构化成员列表。"""
     members_raw = payload.get("members")
     boss_raw = payload.get("bossScores")
     members_list = members_raw if isinstance(members_raw, list) else []
@@ -873,7 +916,7 @@ def _extract_guild_report_rows(payload: dict) -> list[tuple[str, float | None, f
         if nick:
             score_by_name[nick] = score
 
-    rows: list[tuple[str, float | None, float | None]] = []
+    rows: list[_GuildReportMember] = []
     seen_uids: set[str] = set()
     seen_names: set[str] = set()
 
@@ -894,7 +937,10 @@ def _extract_guild_report_rows(payload: dict) -> list[tuple[str, float | None, f
             seen_names.add(nick)
             power = _parse_report_number(item.get("battlePower") if "battlePower" in item else item.get("BattlePower"))
             score = score_by_uid.get(uid) if uid and uid in score_by_uid else score_by_name.get(nick)
-            rows.append((nick, power, score))
+            daily_active = _parse_report_int(item.get("dailyActive") if "dailyActive" in item else item.get("DailyActive"))
+            week_active = _parse_report_int(item.get("weekActive") if "weekActive" in item else item.get("WeekActive"))
+            active_time = _parse_active_timestamp(item.get("activeTime") if "activeTime" in item else item.get("ActiveTime"))
+            rows.append(_GuildReportMember(nick, power, score, daily_active, week_active, active_time))
     else:
         for item in boss_list:
             if not isinstance(item, dict):
@@ -912,10 +958,102 @@ def _extract_guild_report_rows(payload: dict) -> list[tuple[str, float | None, f
             seen_names.add(nick)
             power = _parse_report_number(item.get("battlePower") if "battlePower" in item else item.get("BattlePower"))
             score = _parse_report_number(item.get("score"))
-            rows.append((nick, power, score))
+            rows.append(_GuildReportMember(nick, power, score))
 
-    rows.sort(key=lambda row: (row[2] is None, -(row[2] or 0.0), -(row[1] or 0.0)))
+    rows.sort(key=lambda row: (row.score is None, -(row.score or 0.0), -(row.power or 0.0)))
     return rows
+
+
+def _extract_guild_report_rows(payload: dict) -> list[tuple[str, float | None, float | None]]:
+    """将 EnforceCli guild-report 返回的 members 与 bossScores 合并为 (name, power, score) 列表。"""
+    return [(m.name, m.power, m.score) for m in _extract_guild_report_members(payload)]
+
+
+def _build_kpi_alert_rows(
+    guild_sheet: str,
+    members: list[_GuildReportMember],
+    ref_timestamp: float,
+) -> list[tuple[str, str, str, str | None, int | None, int | None, str]]:
+    """筛选未打魔物、离线超 24 小时或今日活跃度不足 400 的成员，生成 KPI异常 sheet 数据行。"""
+    keyed: list[
+        tuple[int, int, float, int, float, tuple[str, str, str, str | None, int | None, int | None, str]]
+    ] = []
+    for member in members:
+        not_hit = member.score is None or member.score == 0
+        offline_sec = (ref_timestamp - member.active_time) if member.active_time is not None else None
+        offline_over_24h = offline_sec is not None and offline_sec > OFFLINE_ALERT_THRESHOLD_SECONDS
+        low_active = member.daily_active is not None and member.daily_active < DAILY_ACTIVE_ALERT_THRESHOLD
+        if not not_hit and not offline_over_24h and not low_active:
+            continue
+        reasons: list[str] = []
+        if not_hit:
+            reasons.append("未打魔物")
+        if offline_over_24h:
+            reasons.append("离线超24小时")
+        if low_active:
+            reasons.append(f"活跃度不足(<{DAILY_ACTIVE_ALERT_THRESHOLD})")
+        if not_hit and offline_over_24h:
+            priority = 0
+        elif offline_over_24h:
+            priority = 1
+        elif not_hit:
+            priority = 2
+        else:
+            priority = 3
+        row = (
+            guild_sheet,
+            member.name,
+            "、".join(reasons),
+            _format_score(member.score) if member.score else None,
+            member.daily_active,
+            member.week_active,
+            _format_offline_duration(offline_sec),
+        )
+        active_sort = member.daily_active if member.daily_active is not None else 999_999
+        keyed.append((priority, -len(reasons), -(offline_sec or 0.0), active_sort, -(member.power or 0.0), row))
+    keyed.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+    return [item[5] for item in keyed]
+
+
+def _update_kpi_alert_sheet(
+    book,
+    guild_sheet: str,
+    new_alert_rows: list[tuple[str, str, str, str | None, int | None, int | None, str]],
+) -> None:
+    """更新工作簿末尾的 KPI异常 工作表：保留其他公会行、替换当前公会行，人员列全部加粗。"""
+    from openpyxl.styles import Font
+
+    preserved_rows: list[tuple] = []
+    existing_name = next((n for n in book.sheetnames if n.casefold() == KPI_ALERT_SHEET.casefold()), None)
+    if existing_name is not None:
+        old_sheet = book[existing_name]
+        for idx, row in enumerate(old_sheet.iter_rows(values_only=True)):
+            if idx == 0:
+                continue
+            if not row or all(cell in (None, "") for cell in row):
+                continue
+            row_guild = str(row[0] or "").strip()
+            if row_guild.casefold() == guild_sheet.casefold():
+                continue
+            padded = tuple(list(row[:7]) + [None] * max(0, 7 - len(row)))
+            preserved_rows.append(padded)
+        del book[existing_name]
+
+    kpi_sheet = book.create_sheet(KPI_ALERT_SHEET)
+    for col_letter, width in (("A", 18), ("B", 26), ("C", 36), ("D", 16), ("E", 14), ("F", 14), ("G", 18)):
+        kpi_sheet.column_dimensions[col_letter].width = width
+
+    bold_font = Font(bold=True)
+    headers = ("公会", "人员", "异常原因", "魔物得分", "今日活跃度", "本周活跃度", "距上次上线")
+    kpi_sheet.append(headers)
+    for col_idx in range(1, len(headers) + 1):
+        kpi_sheet.cell(1, col_idx).font = bold_font
+
+    for row_number, row_values in enumerate([*preserved_rows, *new_alert_rows], start=2):
+        kpi_sheet.append(row_values)
+        member_cell = kpi_sheet.cell(row_number, 2)
+        member_cell.data_type = "s"
+        member_cell.font = bold_font
 
 
 @contextmanager
@@ -960,15 +1098,17 @@ def write_guild_report_to_workbook(
     """将 EnforceCli guild-report 数据写入群隔离的 mm-dd.xlsx（同名公会工作表覆盖），返回发货快照与统计。"""
     from openpyxl import Workbook, load_workbook
 
-    rows = _extract_guild_report_rows(payload)
-    if not rows:
+    ref_now = now or datetime.now()
+    members = _extract_guild_report_members(payload)
+    if not members:
         raise GuildExcelError("未获取到工会魔物信息（返回数据为空）。")
 
-    target_filename = _validate_filename(filename or (now or datetime.now()).strftime("%m-%d.xlsx"))
+    target_filename = _validate_filename(filename or ref_now.strftime("%m-%d.xlsx"))
     guild_id = payload.get("guildId") or payload.get("GuildId")
     raw_guild_name = sheet_name or str(payload.get("guildName") or payload.get("GuildName") or "").strip()
     fallback_sheet = f"公会{guild_id}" if guild_id else "公会魔物"
     actual_sheet = _sanitize_sheet_name(raw_guild_name, fallback=fallback_sheet)
+    alert_rows = _build_kpi_alert_rows(actual_sheet, members, ref_now.timestamp())
 
     outbox_dir = Path(outbox)
     workbooks_dir = outbox_dir.parent / "workbooks"
@@ -992,9 +1132,10 @@ def write_guild_report_to_workbook(
             sheet.column_dimensions["B"].width = 18
             sheet.column_dimensions["C"].width = 18
             sheet.append(("名称", "战力", "魔物得分"))
-            for row_number, (name, power, score) in enumerate(rows, start=2):
-                sheet.append((name, _format_power(power), _format_score(score)))
+            for row_number, member in enumerate(members, start=2):
+                sheet.append((member.name, _format_power(member.power), _format_score(member.score)))
                 sheet.cell(row_number, 1).data_type = "s"
+            _update_kpi_alert_sheet(book, actual_sheet, alert_rows)
             book.save(staged)
         finally:
             book.close()

@@ -560,7 +560,7 @@ def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(t
     assert "登录成功" in sent[-2]
     assert "SECRET_TOK" not in sent[-2]
     assert "业务菜单" in sent[-1]
-    assert "工会魔物信息获取" in sent[-1]
+    assert "工会KPI获取" in sent[-1]
     assert "刷图(指定关卡) -高危封号" in sent[-1]
     assert "结束会话" in sent[-1]
     assert flow._sessions
@@ -579,7 +579,7 @@ def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(t
     assert excel_path.name == "12-02.xlsx"
     book = load_workbook(excel_path)
     try:
-        assert book.sheetnames == ["星火骑士团"]
+        assert book.sheetnames == ["星火骑士团", "KPI异常"]
         rows = list(book["星火骑士团"].iter_rows(values_only=True))
         assert rows == [
             ("名称", "战力", "魔物得分"),
@@ -587,6 +587,13 @@ def test_login_token_shows_nickname_then_business_menu_and_exports_guild_excel(t
             ("夜风", "18.50m", "861.39b"),
             ("摸鱼侠", "9.20m", None),
         ]
+        kpi_sheet = book["KPI异常"]
+        kpi_rows = list(kpi_sheet.iter_rows(values_only=True))
+        assert kpi_rows == [
+            ("公会", "人员", "异常原因", "魔物得分", "今日活跃度", "本周活跃度", "距上次上线"),
+            ("星火骑士团", "摸鱼侠", "未打魔物", None, None, None, None),
+        ]
+        assert kpi_sheet.cell(2, 2).font.bold is True
     finally:
         book.close()
 
@@ -676,7 +683,95 @@ def test_guild_report_merges_multiple_guilds_into_same_day_workbook_with_min_she
     assert target_chat == "公会大群"
     book = load_workbook(excel_path)
     try:
-        assert book.sheetnames == ["一队", "二队"]
+        assert book.sheetnames == ["一队", "二队", "KPI异常"]
+    finally:
+        book.close()
+
+
+def test_guild_report_kpi_sheet_lists_missing_boss_and_offline_over_24h_bold(tmp_path):
+    ref_now = datetime(2026, 12, 31, 23, 0, 0)
+    ref_ts = int(ref_now.timestamp())
+    payload = {
+        "ok": True,
+        "guildName": "战神一队",
+        "members": [
+            {
+                "userId": 1,
+                "nickName": "活跃主力",
+                "battlePower": 50_000_000,
+                "dailyActive": 600,
+                "weekActive": 4200,
+                "activeTime": ref_ts - 3600,
+            },
+            {
+                "userId": 2,
+                "nickName": "失联已打",
+                "battlePower": 40_000_000,
+                "dailyActive": 0,
+                "weekActive": 300,
+                "activeTime": ref_ts - (26 * 3600),
+            },
+            {
+                "userId": 3,
+                "nickName": "在线摸鱼",
+                "battlePower": 35_000_000,
+                "dailyActive": 500,
+                "weekActive": 3500,
+                "activeTime": ref_ts - 1800,
+            },
+            {
+                "userId": 4,
+                "nickName": "双项异常",
+                "battlePower": 20_000_000,
+                "dailyActive": 0,
+                "weekActive": 100,
+                "activeTime": ref_ts - (50 * 3600),
+            },
+            {
+                "userId": 5,
+                "nickName": "低活跃已打",
+                "battlePower": 30_000_000,
+                "dailyActive": 200,
+                "weekActive": 1500,
+                "activeTime": ref_ts - 7200,
+            },
+        ],
+        "bossScores": [
+            {"userId": 1, "nickName": "活跃主力", "score": 2_500_000_000_000},
+            {"userId": 2, "nickName": "失联已打", "score": 800_000_000_000},
+            {"userId": 5, "nickName": "低活跃已打", "score": 600_000_000_000},
+        ],
+    }
+
+    from src.bot.guild_excel import write_guild_report_to_workbook
+
+    outbox = tmp_path / "outbox"
+    delivery_file, actual_sheet, sheet_count, members_count, matched_count = write_guild_report_to_workbook(
+        payload,
+        "room@chatroom",
+        outbox=outbox,
+        now=ref_now,
+    )
+    assert actual_sheet == "战神一队"
+    assert sheet_count == 1
+    assert members_count == 5
+    assert matched_count == 3
+
+    book = load_workbook(delivery_file)
+    try:
+        assert book.sheetnames == ["战神一队", "KPI异常"]
+        kpi = book["KPI异常"]
+        rows = list(kpi.iter_rows(values_only=True))
+        assert rows == [
+            ("公会", "人员", "异常原因", "魔物得分", "今日活跃度", "本周活跃度", "距上次上线"),
+            ("战神一队", "双项异常", "未打魔物、离线超24小时、活跃度不足(<400)", None, 0, 100, "2天2小时"),
+            ("战神一队", "失联已打", "离线超24小时、活跃度不足(<400)", "800.00b", 0, 300, "1天2小时"),
+            ("战神一队", "在线摸鱼", "未打魔物", None, 500, 3500, "30分钟"),
+            ("战神一队", "低活跃已打", "活跃度不足(<400)", "600.00b", 200, 1500, "2小时"),
+        ]
+        # 人员列全部加粗
+        for row_idx in range(2, len(rows) + 1):
+            assert kpi.cell(row_idx, 2).font.bold is True
     finally:
         book.close()
 
@@ -1029,6 +1124,49 @@ def test_ichiban_watch_wakes_wait_for_outbound_immediately(tmp_path):
     assert "余量 41 -> 40 / 80" in sent[-1]
     finish_watch.set()
     flow._pending_commands[next(iter(flow._pending_commands))].future.result(timeout=2)
+
+
+def test_ichiban_watch_rejects_unknown_box_id_and_allows_retry(tmp_path):
+    entered_wait = Event()
+
+    def blocking_sleep(cancel_event: Event, sec: float) -> bool:
+        entered_wait.set()
+        return cancel_event.wait(timeout=5.0)
+
+    box38 = {
+        "code": 0, "boxId": 38, "itemName": "神铸石", "serverId": 12, "serverBoxNum": 30,
+        "singleDrawDiamondCost": 150, "remainingDiamondCost": 6150, "fullBoxDiamondCost": 12000,
+        "normalLeftCount": 41, "normalMaxCount": 80, "normalProgress": "41 / 80", "lastRewardLeft": 1,
+    }
+    box41 = {
+        "code": 0, "boxId": 41, "itemName": "星辰核心", "serverId": 5, "serverBoxNum": 20,
+        "singleDrawDiamondCost": 300, "remainingDiamondCost": 9000, "fullBoxDiamondCost": 24000,
+        "normalLeftCount": 30, "normalMaxCount": 80, "normalProgress": "30 / 80", "lastRewardLeft": 1,
+    }
+    cli = FakeCli([
+        EnforceCliResult(0, {"loggedIn": True}, "", ""),
+        EnforceCliResult(0, {"ok": True, "nickName": "夺宝小号", "boxes": [box38, box41]}, "", ""),
+    ])
+    flow, sent, _ = _make_example_flow(
+        cli,
+        tmp_path,
+        watch_duration_seconds=600.0,
+        watch_poll_range=(2.0, 4.0),
+        watch_sleep=blocking_sleep,
+    )
+    assert flow.handle("测试群", [make_msg(1, "游戏服务"), make_msg(2, "13800138000"), make_msg(3, "4")])
+    # 误输入菜单序号 4（不在当前奖池列表 38,41 中），应拒绝开启监听并停留在输入页
+    assert flow.handle("测试群", [make_msg(4, "4")])
+    assert "未找到 box_id：4" in sent[-2]
+    assert "38,41" in sent[-2]
+    assert not flow._pending_commands
+    assert flow._sessions
+
+    # 重新输入有效 box_id 38，正常开启监听
+    assert flow.handle("测试群", [make_msg(5, "38")])
+    assert "已开启夺宝监听（box_id：38）" in sent[-1]
+    assert entered_wait.wait(timeout=2)
+    flow.shutdown()
 
 
 @pytest.mark.parametrize(("selection", "runs_args"), [("69 2", ["--runs", "2"]), ("69", [])])

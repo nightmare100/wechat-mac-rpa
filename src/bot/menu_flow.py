@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, time as wall_time
 from typing import Any, Callable
 
 from src.models.base import ActionResult, ChatMessage, SenderType
@@ -277,6 +277,7 @@ class _Session:
     state: dict[str, Any] = field(default_factory=dict)
     after: tuple[int, int] = (0, 0)
     expires_at: float = 0.0
+    prompted_at: int = 0
 
 
 def _render_menu(node: dict[str, Any], state: dict[str, Any]) -> str:
@@ -326,6 +327,7 @@ class MenuFlow:
         mark_replied: Callable[[str, ChatMessage, str], None],
         clock: Callable[[], float] = monotonic,
         send_file: Callable[[str, Path | str], ActionResult] | None = None,
+        wall_clock: Callable[[], float] = wall_time,
     ) -> None:
         self.config = config
         self.registry = registry
@@ -334,6 +336,7 @@ class MenuFlow:
         self.send_file = send_file or send_image
         self.mark_replied = mark_replied
         self._clock = clock
+        self._wall_clock = wall_clock
         self._sessions: dict[tuple[str, str], _Session] = {}
         self._pending_commands: dict[tuple[str, str], _PendingCommand] = {}
         self._outbound_event = Event()
@@ -507,6 +510,16 @@ class MenuFlow:
             session = self._sessions.get(key)
             if session is None or stamp <= session.after:
                 continue
+            if (
+                session.prompted_at > 0
+                and message.create_time is not None
+                and message.create_time >= 1_000_000_000
+                and message.create_time < session.prompted_at
+            ):
+                session.after = max(session.after, stamp)
+                self.mark_replied(chat_name, message, "")
+                handled = True
+                continue
             current_node = snapshot.nodes.get(session.node_id)
             if not isinstance(current_node, dict):
                 continue
@@ -526,12 +539,18 @@ class MenuFlow:
             if body in settings.back_keywords:
                 if not session.history:
                     continue
-                saved = (session.node_id, list(session.history), dict(session.state), session.after, session.expires_at)
+                saved = (
+                    session.node_id, list(session.history), dict(session.state),
+                    session.after, session.expires_at, session.prompted_at,
+                )
                 prev_id = session.history.pop()
                 session.after = stamp
                 session.expires_at = now + settings.session_ttl_seconds
                 if not self._execute_from(chat_name, message, snapshot, prev_id, session):
-                    session.node_id, session.history, session.state, session.after, session.expires_at = saved
+                    (
+                        session.node_id, session.history, session.state,
+                        session.after, session.expires_at, session.prompted_at,
+                    ) = saved
                     self._sessions[key] = session
                     return True
                 handled = True
@@ -549,10 +568,14 @@ class MenuFlow:
                             return True
                         session.after = stamp
                         session.expires_at = now + settings.session_ttl_seconds
+                        session.prompted_at = int(self._wall_clock())
                         self.mark_replied(chat_name, message, invalid_reply)
                         handled = True
                         continue
-                saved = (session.node_id, list(session.history), dict(session.state), session.after, session.expires_at)
+                saved = (
+                    session.node_id, list(session.history), dict(session.state),
+                    session.after, session.expires_at, session.prompted_at,
+                )
                 field_name = str(current_node.get("field", "")).strip()
                 if field_name:
                     session.state[field_name] = body
@@ -563,7 +586,10 @@ class MenuFlow:
                 session.after = stamp
                 session.expires_at = now + settings.session_ttl_seconds
                 if not self._execute_from(chat_name, message, snapshot, next_id, session):
-                    session.node_id, session.history, session.state, session.after, session.expires_at = saved
+                    (
+                        session.node_id, session.history, session.state,
+                        session.after, session.expires_at, session.prompted_at,
+                    ) = saved
                     self._sessions[key] = session
                     return True
                 handled = True
@@ -575,12 +601,18 @@ class MenuFlow:
             next_id = str(matched.get("next", "")).strip()
             if not next_id:
                 continue
-            saved = (session.node_id, list(session.history), dict(session.state), session.after, session.expires_at)
+            saved = (
+                session.node_id, list(session.history), dict(session.state),
+                session.after, session.expires_at, session.prompted_at,
+            )
             session.history.append(session.node_id)
             session.after = stamp
             session.expires_at = now + settings.session_ttl_seconds
             if not self._execute_from(chat_name, message, snapshot, next_id, session):
-                session.node_id, session.history, session.state, session.after, session.expires_at = saved
+                (
+                    session.node_id, session.history, session.state,
+                    session.after, session.expires_at, session.prompted_at,
+                ) = saved
                 self._sessions[key] = session
                 return True
             handled = True
@@ -616,6 +648,7 @@ class MenuFlow:
                 if text and not self._send_and_record(chat_name, message.sender, text, replies):
                     return False
                 session.node_id = current_id
+                session.prompted_at = int(self._wall_clock())
                 break
 
             if node_type == "input":
@@ -624,6 +657,7 @@ class MenuFlow:
                 if prompt and not self._send_and_record(chat_name, message.sender, prompt, replies):
                     return False
                 session.node_id = current_id
+                session.prompted_at = int(self._wall_clock())
                 break
 
             if node_type == "reply":

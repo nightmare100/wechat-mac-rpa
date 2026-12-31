@@ -773,11 +773,25 @@ def register_account_handlers(
                 reply="box_id 格式不正确，请输入正整数，多个用逗号分隔（例如「38,41」）。",
             )
 
+        raw_snapshots = ctx.state.get("ichiban_snapshots")
+        if isinstance(raw_snapshots, dict) and raw_snapshots:
+            valid_ids = {int(bid) for bid in raw_snapshots}
+            invalid_ids = [bid for bid in box_ids if bid not in valid_ids]
+            if invalid_ids:
+                invalid_text = ",".join(str(bid) for bid in invalid_ids)
+                valid_text = ",".join(str(bid) for bid in sorted(valid_ids))
+                return CommandResult(
+                    outcome="retry",
+                    reply=(
+                        f"未找到 box_id：{invalid_text}。"
+                        f"当前可选 box_id：{valid_text}，请重新输入，或回复「返回」/「退出」。"
+                    ),
+                )
+
         ids_text = ",".join(str(bid) for bid in box_ids)
         target_set = set(box_ids)
         role_name = str(ctx.state.get("ichiban_role_name") or ctx.state.get("role_name") or "").strip()
         role_label = f"角色「{role_name}」" if role_name else "当前账号"
-        raw_snapshots = ctx.state.get("ichiban_snapshots")
         initial_snapshots: dict[int, tuple[Any, ...]] = (
             {
                 int(bid): snap
